@@ -1,0 +1,45 @@
+import { Job, NewJob } from "../job/types";
+
+// The persistence contract for the task queue. Nothing in this file
+// imports `pg` or knows about SQL — same idea as the Go version's
+// store.go: this is the seam that would let you swap Postgres for
+// something else without touching the worker loop or CLI, since both
+// of those only ever talk to this interface, never to PostgresStore
+// directly.
+export interface Store {
+  // Durably persists a new job. If idempotencyKey matches an existing
+  // job, returns that existing job instead of creating a duplicate.
+  enqueue(newJob: NewJob): Promise<Job>;
+
+  // Atomically finds one PENDING job whose runAt has arrived, marks it
+  // CLAIMED with a lease, and returns it. Returns null — not a thrown
+  // error — if no job is available; an empty queue is a normal
+  // condition, not a failure.
+  claim(workerId: string, leaseDurationMs: number): Promise<Job | null>;
+
+  // Extends the lease on a job the worker is still actively processing.
+  // Throws if the caller no longer owns the lease (it expired and
+  // someone else claimed it) — the worker must catch this and abandon
+  // work if so.
+  heartbeat(jobId: string, workerId: string, extendMs: number): Promise<void>;
+
+  // Marks a job SUCCEEDED.
+  complete(jobId: string, workerId: string, result?: unknown): Promise<void>;
+
+  // Marks a job FAILED. Depending on retry budget and `retryable`,
+  // either re-queues (with backoff) or moves to dead_letter.
+  fail(
+    jobId: string,
+    workerId: string,
+    errorMessage: string,
+    retryable: boolean
+  ): Promise<void>;
+
+  // Finds all CLAIMED jobs whose lease has expired and returns them to
+  // PENDING. This is what the reaper calls on a timer. Returns the
+  // count requeued.
+  requeueExpiredLeases(): Promise<number>;
+
+  // Fetches a single job for status queries.
+  getById(jobId: string): Promise<Job | null>;
+}

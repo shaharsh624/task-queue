@@ -1,0 +1,55 @@
+import { Pool } from "pg";
+import { PostgresStore } from "./store/postgresStore";
+
+// Minimal one-shot CLI: enqueue a single job, then exit. Placeholder
+// for what becomes a real HTTP producer API later.
+//
+// Usage:
+//   npm run enqueue -- --type=email.send --payload='{"to":"a@b.com"}'
+
+const DB_URL =
+  process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue";
+
+function parseArgs(): { type: string; payload: string; priority: number } {
+  const args = process.argv.slice(2);
+  const get = (flag: string, fallback: string) => {
+    const prefix = `--${flag}=`;
+    const found = args.find((a) => a.startsWith(prefix));
+    return found ? found.slice(prefix.length) : fallback;
+  };
+
+  return {
+    type: get("type", "example.job"),
+    payload: get("payload", "{}"),
+    priority: parseInt(get("priority", "0"), 10),
+  };
+}
+
+async function main() {
+  const { type, payload, priority } = parseArgs();
+
+  let parsedPayload: unknown;
+  try {
+    parsedPayload = JSON.parse(payload);
+  } catch {
+    console.error(`payload is not valid JSON: ${payload}`);
+    process.exit(1);
+  }
+
+  const pool = new Pool({ connectionString: DB_URL });
+  const store = new PostgresStore(pool);
+
+  const job = await store.enqueue({
+    jobType: type,
+    payload: parsedPayload,
+    priority,
+  });
+
+  console.log(`enqueued job ${job.id} (type=${job.jobType}, status=${job.status})`);
+  await pool.end();
+}
+
+main().catch((err) => {
+  console.error("enqueue failed:", err);
+  process.exit(1);
+});
