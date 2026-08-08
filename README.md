@@ -74,7 +74,7 @@ Status should show `succeeded`.
 - `claim()` and `fail()` check out a dedicated `client` from the pool
   for their transactions (`BEGIN`/`COMMIT`/`ROLLBACK` as explicit
   queries) — same reason as Go's `tx.Begin()`: a transaction needs the
-  _same_ underlying connection across multiple statements.
+  *same* underlying connection across multiple statements.
 - The `finally { client.release() }` block is doing the same job as
   Go's `defer tx.Rollback()` — guaranteed cleanup no matter which path
   through the function you took.
@@ -92,3 +92,33 @@ Status should show `succeeded`.
 - Open `src/store/postgresStore.ts` and read `claim()` — same logic as
   the Go version, just as async/await instead of Go's explicit
   err-checking
+
+## Phase 2 — concurrency stress test
+
+Proves multiple workers running at the same time never claim the same
+job. Run the migration first if you haven't:
+
+```powershell
+Get-Content migrations\0002_processed_by_log.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+```
+
+Then:
+
+```powershell
+# 1. Seed 50 jobs
+npx ts-node src/test/seed.ts 50
+
+# 2. Spawn 5 real worker processes, let them race for the jobs,
+#    wait for the queue to drain, then stop them
+npx ts-node src/test/spawnWorkers.ts 5
+
+# 3. Check the results
+npx ts-node src/test/checkDoubleClaims.ts
+```
+
+Expect `✅ PASS` — 50 log entries, 50 succeeded jobs, 0 double-claims.
+
+Try cranking up the numbers (`seed.ts 500`, `spawnWorkers.ts 20`) to
+put more pressure on it. If you ever see a `❌ FAIL`, that's a genuine
+bug worth digging into — paste the output and we'll debug from there.
+
