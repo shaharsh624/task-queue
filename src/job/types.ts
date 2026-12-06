@@ -42,6 +42,11 @@ export interface Job {
 
   lastError: string | null;
 
+  // Phase 8: jobs sharing a partitionKey run one at a time, in
+  // partitionSeq order (= enqueue commit order). Both null for unkeyed jobs.
+  partitionKey: string | null;
+  partitionSeq: number | null;
+
   createdAt: Date;
   updatedAt: Date;
 }
@@ -61,6 +66,9 @@ export interface NewJob {
   // exclusive with runAt.
   delayMs?: number;
   maxAttempts?: number;
+  // Serialize with every other job that has the same key: at most one of
+  // them runs at a time, in enqueue order. Omit for no ordering.
+  partitionKey?: string | null;
 }
 
 // `satisfies` above only proves every listed value is a real status;

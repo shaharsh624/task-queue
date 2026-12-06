@@ -28,6 +28,9 @@ export interface Job {
   claimedAt: string | null;
   leaseExpiresAt: string | null;
   lastError: string | null;
+  // Jobs sharing a partitionKey run one at a time, in partitionSeq order.
+  partitionKey: string | null;
+  partitionSeq: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -47,6 +50,7 @@ export interface NewJobInput {
   priority?: number;
   maxAttempts?: number;
   idempotencyKey?: string;
+  partitionKey?: string;
   delayMs?: number;
 }
 

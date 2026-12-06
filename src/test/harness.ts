@@ -40,13 +40,14 @@ export function startProcess(
   label: string,
   script: string,
   env: Record<string, string>,
-  preload: string[] = []
+  preload: string[] = [],
+  opts: { quiet?: boolean } = {} // quiet: drop stdout (per-job logs), keep stderr
 ): ChildProcess {
   const args = ["-r", "ts-node/register", ...preload.flatMap((p) => ["-r", p]), script];
   const child = spawn(process.execPath, args, {
     cwd: ROOT,
     env: { ...process.env, TS_NODE_TRANSPILE_ONLY: "true", ...env },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", opts.quiet ? "ignore" : "pipe", "pipe"],
   });
   children.add(child);
   child.on("exit", () => children.delete(child));
@@ -56,7 +57,7 @@ export function startProcess(
       .split(/\r?\n/)
       .filter(Boolean)
       .forEach((line) => console.log(`        [${label}] ${line}`));
-  child.stdout!.on("data", prefix);
+  child.stdout?.on("data", prefix);
   child.stderr!.on("data", prefix);
   return child;
 }

@@ -5,12 +5,12 @@ import { PostgresStore } from "./store/postgresStore";
 // for what becomes a real HTTP producer API later.
 //
 // Usage:
-//   npm run enqueue -- --type=email.send --payload='{"to":"a@b.com"}'
+//   npx ts-node src/cli.ts --type=email.send --payload='{"to":"a@b.com"}' [--priority=2] [--partition-key=account:42]
 
 const DB_URL =
   process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue";
 
-function parseArgs(): { type: string; payload: string; priority: number } {
+function parseArgs(): { type: string; payload: string; priority: number; partitionKey: string | null } {
   const args = process.argv.slice(2);
   const get = (flag: string, fallback: string) => {
     const prefix = `--${flag}=`;
@@ -22,11 +22,12 @@ function parseArgs(): { type: string; payload: string; priority: number } {
     type: get("type", "example.job"),
     payload: get("payload", "{}"),
     priority: parseInt(get("priority", "0"), 10),
+    partitionKey: get("partition-key", "") || null,
   };
 }
 
 async function main() {
-  const { type, payload, priority } = parseArgs();
+  const { type, payload, priority, partitionKey } = parseArgs();
 
   let parsedPayload: unknown;
   try {
@@ -43,9 +44,14 @@ async function main() {
     jobType: type,
     payload: parsedPayload,
     priority,
+    partitionKey,
   });
 
-  console.log(`enqueued job ${job.id} (type=${job.jobType}, status=${job.status})`);
+  console.log(
+    `enqueued job ${job.id} (type=${job.jobType}, status=${job.status}` +
+      (job.partitionKey ? `, partition=${job.partitionKey} #${job.partitionSeq}` : "") +
+      ")"
+  );
   await pool.end();
 }
 

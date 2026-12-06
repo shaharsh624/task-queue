@@ -34,7 +34,23 @@ export class PostgresStore implements Store {
   constructor(private pool: Pool) { }
 
   async enqueue(newJob: NewJob): Promise<Job> {
-    return (await insertJob(this.pool, newJob)).job;
+    // A keyed insert takes a per-key advisory lock that must be held
+    // until COMMIT (that's what makes seq order = commit order), so it
+    // needs an explicit transaction. Unkeyed inserts stay one autocommit
+    // statement.
+    if (newJob.partitionKey == null) return (await insertJob(this.pool, newJob)).job;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { job } = await insertJob(client, newJob);
+      await client.query("COMMIT");
+      return job;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   // The single most important function in the system — this is what
@@ -51,6 +67,26 @@ export class PostgresStore implements Store {
   // itself guarantees they'll never both lock the same row. This is
   // the database doing our concurrency control for us.
   async claim(workerId: string, leaseDurationMs: number): Promise<Job | null> {
+    // The head-of-partition rule above reads, then writes, so two claims
+    // can in rare races both think a key is free (e.g. a DLQ replay makes
+    // an OLD job pending while another worker's claim of a newer job in
+    // the same key is still uncommitted). The unique index
+    // uq_jobs_one_claimed_per_partition refuses the second claimed row:
+    // our UPDATE waits for the other claim to commit, then fails with
+    // 23505. That is not an error, just a lost race. Retry with a fresh
+    // snapshot, which now sees the key as busy and picks something else.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.claimOnce(workerId, leaseDurationMs);
+      } catch (err) {
+        if (isPartitionClaimConflict(err) && attempt < 5) continue;
+        if (isPartitionClaimConflict(err)) return null; // keep losing: let the poll loop back off
+        throw err;
+      }
+    }
+  }
+
+  private async claimOnce(workerId: string, leaseDurationMs: number): Promise<Job | null> {
     // Explicit client checkout + transaction. Unlike a single
     // this.pool.query(...) call (which grabs a connection, runs one
     // query, returns it to the pool), a transaction needs the SAME
@@ -62,12 +98,31 @@ export class PostgresStore implements Store {
     try {
       await client.query("BEGIN");
 
+      // Phase 8: a keyed job is only eligible if it is the head of its
+      // partition: nothing in its key is running, and nothing older in
+      // its key is unfinished (even a pending job waiting out a retry
+      // backoff, so job N+1 never overtakes job N). Unkeyed jobs skip
+      // both probes.
+      //
+      // The second probe says `status IN ('pending', 'claimed')` on
+      // purpose, matching idx_jobs_partition_unfinished exactly. With
+      // `status = 'pending'` the planner may answer it by walking
+      // idx_jobs_claimable (every pending job), and after an ANALYZE on
+      // an idle queue it does: ~1ms per probe under a burst. See
+      // migration 0009. Including 'claimed' changes nothing semantically,
+      // since the first probe already blocks a key with a claimed job.
       const selectResult = await client.query(
-        `SELECT id FROM jobs
-         WHERE status = 'pending' AND run_at <= now()
-         ORDER BY priority DESC, run_at ASC
+        `SELECT j.id FROM jobs j
+         WHERE j.status = 'pending' AND j.run_at <= now()
+           AND (j.partition_key IS NULL OR (
+                 NOT EXISTS (SELECT 1 FROM jobs c
+                             WHERE c.partition_key = j.partition_key AND c.status = 'claimed')
+             AND NOT EXISTS (SELECT 1 FROM jobs p
+                             WHERE p.partition_key = j.partition_key AND p.status IN ('pending', 'claimed')
+                               AND p.partition_seq < j.partition_seq)))
+         ORDER BY j.priority DESC, j.run_at ASC
          LIMIT 1
-         FOR UPDATE SKIP LOCKED`
+         FOR UPDATE OF j SKIP LOCKED`
       );
 
       if (selectResult.rows.length === 0) {
@@ -689,6 +744,16 @@ async function insertJob(db: Queryable, newJob: NewJob): Promise<{ job: Job; ins
   const maxAttempts = newJob.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const priority = newJob.priority ?? 0;
   const idempotencyKey = newJob.idempotencyKey ?? null;
+  const partitionKey = newJob.partitionKey ?? null;
+
+  if (partitionKey !== null) {
+    // Serialize enqueues per key until the caller's transaction commits
+    // (xact lock), so the seq taken below is ordered like the commits.
+    // Hash collisions between keys only add a little serialization;
+    // they can't break anything. The caller MUST be in a transaction:
+    // on an autocommit connection the lock would end with this statement.
+    await db.query(`SELECT pg_advisory_xact_lock($1, hashtext($2))`, [PARTITION_LOCK_NAMESPACE, partitionKey]);
+  }
 
   // ON CONFLICT backs idempotent submission: if idempotencyKey already
   // exists, we don't error; we return the existing row. DO UPDATE SET
@@ -697,11 +762,12 @@ async function insertJob(db: Queryable, newJob: NewJob): Promise<{ job: Job; ins
   // a freshly inserted row (an updated row has a nonzero xmax), which
   // tells the caller whether this call created the job.
   const { rows } = await db.query(
-    `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts)
-     VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now() + $7 * interval '1 millisecond'), $6)
+    `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts, partition_key, partition_seq)
+     VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now() + $7 * interval '1 millisecond'), $6,
+             $8::text, CASE WHEN $8::text IS NULL THEN NULL ELSE nextval('job_partition_seq') END)
      ON CONFLICT (idempotency_key) DO UPDATE SET id = jobs.id
      RETURNING *, (xmax = 0) AS inserted`,
-    [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts, delayMs]
+    [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts, delayMs, partitionKey]
   );
   return { job: rowToJob(rows[0]), inserted: rows[0].inserted };
 }
@@ -755,9 +821,20 @@ function rowToJob(row: any): Job {
     claimedAt: row.claimed_at,
     leaseExpiresAt: row.lease_expires_at,
     lastError: row.last_error,
+    partitionKey: row.partition_key,
+    partitionSeq: row.partition_seq === null ? null : Number(row.partition_seq), // bigint arrives as a string
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+// First argument of the two-key advisory lock: keeps partition locks in
+// their own namespace, apart from any other advisory lock user.
+const PARTITION_LOCK_NAMESPACE = 0x7451; // arbitrary, fixed
+
+function isPartitionClaimConflict(err: unknown): boolean {
+  const e = err as { code?: string; constraint?: string };
+  return e?.code === "23505" && e.constraint === "uq_jobs_one_claimed_per_partition";
 }
 
 // Exponential backoff: base * 2^attempts, plus random jitter to avoid a

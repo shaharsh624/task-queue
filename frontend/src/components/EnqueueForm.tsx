@@ -11,6 +11,7 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
   const [priority, setPriority] = useState(0);
   const [maxAttempts, setMaxAttempts] = useState(5);
   const [idempotencyKey, setIdempotencyKey] = useState("");
+  const [partitionKey, setPartitionKey] = useState("");
   const [count, setCount] = useState(1);
   const [delaySec, setDelaySec] = useState(0);
   const [submitting, setSubmitting] = useState(false);
@@ -38,15 +39,17 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
             priority,
             maxAttempts,
             idempotencyKey: idempotencyKey || undefined,
+            partitionKey: partitionKey || undefined,
             delayMs: delaySec > 0 ? Math.round(delaySec * 1000) : undefined,
           })
         )
       );
       const unique = new Set(jobs.map((j) => j.id)).size;
       const when = delaySec > 0 ? ` (runs in ${delaySec}s)` : "";
+      const serial = partitionKey && unique > 1 ? `, one at a time in partition ${partitionKey}` : "";
       onEnqueued(
         unique === jobs.length
-          ? `Enqueued ${unique} job${unique === 1 ? "" : "s"}${when}`
+          ? `Enqueued ${unique} job${unique === 1 ? "" : "s"}${when}${serial}`
           : `Sent ${jobs.length} requests → ${unique} job (idempotency key deduplicated)`
       );
     } catch (err) {
@@ -116,6 +119,15 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
       <label>
         Idempotency key <span className="hint">(optional)</span>
         <input value={idempotencyKey} onChange={(e) => setIdempotencyKey(e.target.value)} maxLength={200} />
+      </label>
+      <label>
+        Partition key <span className="hint">(optional: same key = one at a time, in order)</span>
+        <input
+          value={partitionKey}
+          onChange={(e) => setPartitionKey(e.target.value)}
+          maxLength={200}
+          placeholder="e.g. account:42"
+        />
       </label>
       {error && <div className="field-error">{error}</div>}
       <button className="btn btn-primary" type="submit" disabled={submitting || payloadError !== null}>

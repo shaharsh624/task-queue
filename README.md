@@ -293,3 +293,73 @@ Prove it (no other workers, reapers or schedulers running, empty queue; ~30s):
 ```powershell
 npx ts-node src/test/observability.ts
 ```
+
+## Phase 8: partitioning by key, load test
+
+```powershell
+Get-Content migrations\0008_partition_keys.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+Get-Content migrations\0009_partition_probe_index.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+```
+
+Jobs that share a `partitionKey` run **one at a time, in the order their
+enqueue committed**. Jobs without a key are unaffected and run in parallel
+as before.
+
+```powershell
+npx ts-node src/cli.ts --type=email.send --partition-key=account:42
+Invoke-RestMethod -Method Post http://localhost:3001/api/jobs -ContentType application/json -Body '{"jobType":"email.send","partitionKey":"account:42"}'
+```
+
+The dashboard's enqueue form has a partition key field, and the jobs table shows each job's key and sequence number.
+
+- A failing head job blocks its key through its retry backoff, so job N+1
+  never overtakes job N. The key unblocks when the head succeeds,
+  dead-letters or is cancelled. A crash-looping head is dead-lettered by the
+  reaper (Phase 4), so it can't block its key forever.
+- Priority orders heads *across* keys; it never lets a job jump its own key.
+
+How it's enforced:
+
+| Piece | Job |
+|---|---|
+| claim rule | a keyed job is eligible only if nothing in its key is `claimed` and nothing older in its key is unfinished |
+| `uq_jobs_one_claimed_per_partition` | partial unique index: the database refuses a 2nd claimed job per key, so races in the rule above (e.g. a DLQ replay committing an old job mid-claim) can't break it. `claim()` treats the resulting 23505 as a lost race and retries |
+| per-key advisory lock at enqueue | held until commit, so `partition_seq` order = commit order. Without it, a slow enqueue could take a lower seq, commit late, and jump ahead of a job that was already visible |
+
+Prove it (no other workers, reapers or schedulers running, empty queue; ~30s):
+
+```powershell
+npx ts-node src/test/partitioning.ts
+```
+
+Part A covers each rule step by step and builds both races deterministically
+with a held-open transaction. Part B runs 4 workers and a reaper over 8
+contended keys, a head that fails once and a head that crashes its worker
+twice. It checks ordering from the history table and, independently, with a
+probe handler that holds an advisory lock per key while it runs.
+
+Load test (real workers, no-op handler, each scenario from a vacuumed table with
+statistics gathered while idle):
+
+```powershell
+npx ts-node src/test/loadTest.ts 8 2000   # workers, jobs per group
+```
+
+Measured with 8 workers on Docker Desktop (Windows). Absolute numbers vary between runs on this machine; the ratios are stable:
+
+| Scenario | jobs/s |
+|---|---|
+| unkeyed | ~455 |
+| 200 keys x 10 | ~455 |
+| 4 keys x 500 (at most 4 in flight) | ~235–260 |
+| one key with a 2000-job backlog at higher priority, in front of 2000 unkeyed jobs | ~217 |
+
+The load test found a real bug. Keyed claims were up to 50x slower after
+`ANALYZE` had run on an idle queue: the planner believed nothing was
+pending and answered the "older job in my key?" probe by walking every
+pending job. Migration 0009 rewrites the probe so that bad plan is not
+possible at all (details in the file).
+
+The last row is the known limit of this design. Every claim walks past the hot key's blocked
+rows (about 1ms per 2,000) before reaching other work. A per-key "head" table would remove that
+walk, at the cost of more writes on every transition; it isn't built.

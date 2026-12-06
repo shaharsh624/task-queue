@@ -71,3 +71,43 @@ registry.register("test.credit", credit(() => "credit"));
 // or a random id). The ledger can't recognise the duplicate, so this
 // double-credits. Proves the test can fail, and that the KEY is the contract.
 registry.register("test.credit-naive", credit((attempt) => `credit-attempt-${attempt}`));
+
+// ---- Phase 8: partitioning ----
+
+// Independent witness for "one at a time per key". While it runs, the
+// probe holds a session advisory lock named after payload.key on its OWN
+// connection (not through the queue). If the lock is already held, two
+// jobs of the same key are executing at once: it dead-letters with an
+// OVERLAP error the test looks for. A SIGKILLed worker's connection
+// dies with it, which releases the lock, so crashes can't fake a hit.
+let probePool: import("pg").Pool | null = null;
+const PROBE_LOCK_NAMESPACE = 0x7452;
+
+registry.register("test.partition-probe", async (payload, ctx) => {
+  const { key, holdMs = 20, failUntilAttempt = 0 } = payload as {
+    key: string | null;
+    holdMs?: number;
+    failUntilAttempt?: number;
+  };
+  if (!probePool) {
+    const { Pool } = await import("pg");
+    probePool = new Pool({
+      connectionString: process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue",
+      max: 2,
+    });
+  }
+  const client = key ? await probePool.connect() : null;
+  try {
+    if (client) {
+      const { rows } = await client.query(`SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok`, [PROBE_LOCK_NAMESPACE, key]);
+      if (!rows[0].ok) throw new TerminalError(`OVERLAP: another job of partition ${key} is running`);
+    }
+    await sleep(holdMs, ctx.signal);
+    if (ctx.attempt < failUntilAttempt) throw new Error(`simulated failure on attempt ${ctx.attempt}`);
+  } finally {
+    if (client) {
+      await client.query(`SELECT pg_advisory_unlock_all()`).catch(() => {});
+      client.release();
+    }
+  }
+});

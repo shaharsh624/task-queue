@@ -50,7 +50,14 @@ export function JobsTable({
                   <td className="mono" title={job.id}>
                     {shortId(job.id)}
                   </td>
-                  <td className="type">{job.jobType}</td>
+                  <td className="type">
+                    {job.jobType}
+                    {job.partitionKey && (
+                      <span className="partition" title={`partition ${job.partitionKey}, #${job.partitionSeq}`}>
+                        {job.partitionKey}
+                      </span>
+                    )}
+                  </td>
                   <td>
                     <span className="badge" data-status={job.status}>
                       {STATUS_LABEL[job.status]}
@@ -99,6 +106,8 @@ function JobDetail({ job, now }: { job: Job; now: number }) {
         <dd className="mono">{job.id}</dd>
         <dt>Idempotency key</dt>
         <dd className="mono">{job.idempotencyKey ?? "—"}</dd>
+        <dt>Partition</dt>
+        <dd className="mono">{job.partitionKey ? `${job.partitionKey} · #${job.partitionSeq}` : "—"}</dd>
         <dt>Claimed by</dt>
         <dd className="mono">{job.claimedBy ?? "—"}</dd>
         <dt>Lease expires</dt>

@@ -16,7 +16,7 @@ import { renderPrometheus } from "./prometheus";
 //   GET  /api/stats
 //   GET  /api/jobs?status=&limit=&offset=
 //   GET  /api/jobs/:id
-//   POST /api/jobs                 { jobType, payload?, priority?, maxAttempts?, idempotencyKey?, runAt? | delayMs? }
+//   POST /api/jobs                 { jobType, payload?, priority?, maxAttempts?, idempotencyKey?, partitionKey?, runAt? | delayMs? }
 //   POST /api/jobs/:id/cancel      pending     -> cancelled
 //   POST /api/jobs/:id/retry       dead_letter -> pending
 //   GET    /api/schedules
@@ -305,6 +305,14 @@ function parseNewJob(body: unknown): NewJob {
     idempotencyKey = b.idempotencyKey;
   }
 
+  let partitionKey: string | null = null;
+  if (b.partitionKey !== undefined && b.partitionKey !== null && b.partitionKey !== "") {
+    if (typeof b.partitionKey !== "string" || b.partitionKey.length > 200) {
+      throw new HttpError(400, "partitionKey must be a string (max 200 chars)");
+    }
+    partitionKey = b.partitionKey;
+  }
+
   let runAt: Date | undefined;
   if (b.runAt !== undefined && b.runAt !== null && b.runAt !== "") {
     runAt = typeof b.runAt === "string" ? new Date(b.runAt) : new Date(NaN);
@@ -329,6 +337,7 @@ function parseNewJob(body: unknown): NewJob {
     priority: parseIntInRange(b.priority, "priority", -1_000_000, 1_000_000, 0),
     maxAttempts: parseIntInRange(b.maxAttempts, "maxAttempts", 1, 100, 5),
     idempotencyKey,
+    partitionKey,
     runAt,
     delayMs,
   };

@@ -87,6 +87,17 @@ async function main() {
   check("same idempotencyKey -> same job id", a.json?.id && a.json.id === b.json?.id, [a.json?.id, b.json?.id]);
   await call("POST", `/api/jobs/${a.json.id}/cancel`);
 
+  console.log("partition key (Phase 8)");
+  check("non-string partitionKey -> 400", (await call("POST", "/api/jobs", { jobType: "x", partitionKey: 42 })).status === 400);
+  const p1 = await call("POST", "/api/jobs", { jobType: `${tag}.part`, partitionKey: `${tag}-acct` });
+  const p2 = await call("POST", "/api/jobs", { jobType: `${tag}.part`, partitionKey: `${tag}-acct` });
+  check("partitionKey round-trips with increasing partitionSeq",
+    p1.status === 201 && p1.json?.partitionKey === `${tag}-acct` && p2.json?.partitionSeq > p1.json?.partitionSeq,
+    [p1.json?.partitionSeq, p2.json?.partitionSeq]);
+  check("unkeyed job has null partition fields", created.json?.partitionKey === null && created.json?.partitionSeq === null);
+  await call("POST", `/api/jobs/${p1.json.id}/cancel`);
+  await call("POST", `/api/jobs/${p2.json.id}/cancel`);
+
   console.log("cancel");
   const c1 = await call("POST", `/api/jobs/${id}/cancel`);
   check("cancel pending -> 200 cancelled", c1.status === 200 && c1.json?.status === "cancelled", c1);
