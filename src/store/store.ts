@@ -1,4 +1,4 @@
-import { Job, NewJob } from "../job/types";
+import { Job, JobPage, JobStats, ListJobsQuery, NewJob, TransitionResult } from "../job/types";
 
 // The persistence contract for the task queue. Nothing in this file
 // imports `pg` or knows about SQL — same idea as the Go version's
@@ -42,4 +42,24 @@ export interface Store {
 
   // Fetches a single job for status queries.
   getById(jobId: string): Promise<Job | null>;
+
+  // ---- Operator / dashboard surface (Phase 2.5) ----
+
+  // Newest-first page of jobs, optionally filtered by status.
+  listJobs(query: ListJobsQuery): Promise<JobPage>;
+
+  // Count of jobs in every status. Statuses with zero jobs are present
+  // with 0, so callers never have to handle missing keys.
+  getStats(): Promise<JobStats>;
+
+  // pending -> cancelled. Only pending jobs can be cancelled: a claimed
+  // job is owned by a worker's lease, and yanking it from under the
+  // worker would break invariant 3. Cancelling in-flight work needs
+  // cooperative cancellation (worker checks on heartbeat), which is a
+  // later phase.
+  cancel(jobId: string): Promise<TransitionResult>;
+
+  // dead_letter -> pending, with a fresh retry budget (attempts = 0)
+  // and run_at = now. last_error is kept so the history isn't lost.
+  retryDeadLetter(jobId: string): Promise<TransitionResult>;
 }

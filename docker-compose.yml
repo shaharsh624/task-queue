@@ -9,7 +9,9 @@ services:
       POSTGRES_PASSWORD: taskqueue
       POSTGRES_DB: taskqueue
     ports:
-      - "5432:5432"
+      # Host port is overridable because a native Windows Postgres service
+      # on 5432 silently shadows this container for localhost clients.
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - taskqueue-pgdata:/var/lib/postgresql/data
     healthcheck:

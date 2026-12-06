@@ -1,5 +1,14 @@
 import { Pool, PoolClient } from "pg";
-import { Job, NewJob } from "../job/types";
+import {
+  JOB_STATUSES,
+  Job,
+  JobPage,
+  JobStats,
+  JobStatus,
+  ListJobsQuery,
+  NewJob,
+  TransitionResult,
+} from "../job/types";
 import { Store } from "./store";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
@@ -15,7 +24,12 @@ export class PostgresStore implements Store {
   constructor(private pool: Pool) { }
 
   async enqueue(newJob: NewJob): Promise<Job> {
-    const runAt = newJob.runAt ?? new Date();
+    // null -> the SQL below substitutes the DB's now(). "Now" must come
+    // from ONE clock: claim() compares run_at against Postgres's now(),
+    // so stamping it with the app server's clock means any skew delays
+    // (or prematurely releases) jobs. Observed: Docker's VM clock ran
+    // ~1.6s behind Windows, making fresh jobs unclaimable for 1.6s.
+    const runAt = newJob.runAt ?? null;
     const maxAttempts = newJob.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     const priority = newJob.priority ?? 0;
     const idempotencyKey = newJob.idempotencyKey ?? null;
@@ -27,7 +41,7 @@ export class PostgresStore implements Store {
     // anything from a statement that matched zero new inserts).
     const { rows } = await this.pool.query(
       `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts)
-       VALUES ($1, $2, $3, $4, $5, $6)
+       VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now()), $6)
        ON CONFLICT (idempotency_key) DO UPDATE SET id = jobs.id
        RETURNING *`,
       [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts]
@@ -78,19 +92,21 @@ export class PostgresStore implements Store {
       }
 
       const jobId = selectResult.rows[0].id;
-      const leaseExpiresAt = new Date(Date.now() + leaseDurationMs);
 
       const updateResult = await client.query(
         `UPDATE jobs
          SET status = 'claimed',
              claimed_by = $1,
              claimed_at = now(),
-             lease_expires_at = $2,
+             -- DB clock, same as requeueExpiredLeases() compares
+             -- against. An app-clock expiry would make leases
+             -- shorter or longer by the skew; shorter = double runs.
+             lease_expires_at = now() + $2 * interval '1 millisecond',
              attempts = attempts + 1,
              updated_at = now()
          WHERE id = $3
          RETURNING *`,
-        [workerId, leaseExpiresAt, jobId]
+        [workerId, leaseDurationMs, jobId]
       );
 
       await client.query("COMMIT");
@@ -226,6 +242,96 @@ export class PostgresStore implements Store {
     const { rows } = await this.pool.query(`SELECT * FROM jobs WHERE id = $1`, [jobId]);
     if (rows.length === 0) return null;
     return rowToJob(rows[0]);
+  }
+
+  async listJobs({ status, limit, offset }: ListJobsQuery): Promise<JobPage> {
+    // Same WHERE for both queries so `total` always describes the same
+    // set the page was cut from. The two run concurrently on separate
+    // pool connections; they can disagree by a few rows under live
+    // load, which is fine for a dashboard (not a correctness path).
+    const where = status ? `WHERE status = $1` : ``;
+    const filterParams = status ? [status] : [];
+
+    const [pageResult, countResult] = await Promise.all([
+      this.pool.query(
+        `SELECT * FROM jobs ${where}
+         ORDER BY created_at DESC, id
+         LIMIT $${filterParams.length + 1} OFFSET $${filterParams.length + 2}`,
+        [...filterParams, limit, offset]
+      ),
+      this.pool.query(`SELECT count(*)::int AS total FROM jobs ${where}`, filterParams),
+    ]);
+
+    return {
+      jobs: pageResult.rows.map(rowToJob),
+      total: countResult.rows[0].total,
+    };
+  }
+
+  async getStats(): Promise<JobStats> {
+    const { rows } = await this.pool.query(
+      `SELECT status, count(*)::int AS count FROM jobs GROUP BY status`
+    );
+
+    // Start from all-zeros so statuses with no rows still appear.
+    const stats = Object.fromEntries(JOB_STATUSES.map((s) => [s, 0])) as JobStats;
+    for (const row of rows) stats[row.status as JobStatus] = row.count;
+    return stats;
+  }
+
+  async cancel(jobId: string): Promise<TransitionResult> {
+    return this.transition(
+      jobId,
+      "pending",
+      `status = 'cancelled',
+       last_error = 'cancelled by user',
+       updated_at = now()`
+    );
+  }
+
+  async retryDeadLetter(jobId: string): Promise<TransitionResult> {
+    // Claim columns are already NULL-irrelevant for a dead_letter row,
+    // but clear them anyway so the row looks exactly like a fresh
+    // pending job to claim() and to anyone reading it.
+    return this.transition(
+      jobId,
+      "dead_letter",
+      `status = 'pending',
+       attempts = 0,
+       run_at = now(),
+       claimed_by = NULL,
+       claimed_at = NULL,
+       lease_expires_at = NULL,
+       updated_at = now()`
+    );
+  }
+
+  // Compare-and-set on status. The single UPDATE ... WHERE status =
+  // $from is the whole transition: Postgres row-locks the row for the
+  // statement, so two concurrent callers (or a caller racing a worker's
+  // claim) cannot both win. No explicit transaction needed — invariant
+  // 5 is about multi-statement transitions, and this is one statement.
+  //
+  // Only when the CAS misses do we read the row again, purely to tell
+  // the caller WHY (missing vs. wrong state). That read is advisory:
+  // the status it reports may already be stale, but the refusal itself
+  // was decided atomically.
+  private async transition(
+    jobId: string,
+    from: JobStatus,
+    setClause: string
+  ): Promise<TransitionResult> {
+    const updated = await this.pool.query(
+      `UPDATE jobs SET ${setClause}
+       WHERE id = $1 AND status = $2
+       RETURNING *`,
+      [jobId, from]
+    );
+    if (updated.rows.length === 1) return { ok: true, job: rowToJob(updated.rows[0]) };
+
+    const current = await this.pool.query(`SELECT status FROM jobs WHERE id = $1`, [jobId]);
+    if (current.rows.length === 0) return { ok: false, reason: "not_found" };
+    return { ok: false, reason: "invalid_state", currentStatus: current.rows[0].status };
   }
 }
 

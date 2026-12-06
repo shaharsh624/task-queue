@@ -122,3 +122,39 @@ Try cranking up the numbers (`seed.ts 500`, `spawnWorkers.ts 20`) to
 put more pressure on it. If you ever see a `❌ FAIL`, that's a genuine
 bug worth digging into — paste the output and we'll debug from there.
 
+
+## Phase 2.5: HTTP API + dashboard
+
+```powershell
+Get-Content migrations\0003_cancelled_status.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+
+npx ts-node src/api/server.ts          # API on :3001
+cd frontend; npm install; npm run dev  # dashboard on :5173
+```
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/health` | |
+| GET | `/api/stats` | count per status (zeros included) |
+| GET | `/api/jobs?status=&limit=&offset=` | newest first, `limit` 1–200 (default 50) |
+| GET | `/api/jobs/:id` | 400 for non-UUID, 404 if missing |
+| POST | `/api/jobs` | `{ jobType, payload?, priority?, maxAttempts?, idempotencyKey?, runAt? }` → 201 |
+| POST | `/api/jobs/:id/cancel` | pending → cancelled; 409 otherwise |
+| POST | `/api/jobs/:id/retry` | dead_letter → pending, attempts reset; 409 otherwise |
+
+Prove it (run with no workers running):
+
+```powershell
+npx ts-node src/test/apiSmoke.ts
+```
+
+### "password authentication failed for user taskqueue"
+
+If a native Windows Postgres service is installed, it also listens on
+5432 and answers `localhost` instead of the container. Either stop that
+service, or move the container:
+
+```powershell
+$env:POSTGRES_PORT = 5433; docker compose up -d
+$env:DATABASE_URL = "postgres://taskqueue:taskqueue@localhost:5433/taskqueue"
+```

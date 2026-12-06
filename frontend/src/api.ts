@@ -1,0 +1,47 @@
+import type { Job, JobPage, JobStats, JobStatus, NewJobInput } from "./types";
+
+const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://localhost:3001";
+
+// Error carrying the API's own message (e.g. "cannot cancel a job in
+// status 'claimed'"), so the UI can show the real reason for a 409.
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      ...init,
+      headers: init?.body ? { "content-type": "application/json" } : undefined,
+    });
+  } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
+    throw new ApiError(0, `API unreachable at ${BASE}`);
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError(res.status, body?.error ?? `HTTP ${res.status}`);
+  return body as T;
+}
+
+export const api = {
+  stats: (signal?: AbortSignal) => request<JobStats>("/api/stats", { signal }),
+
+  listJobs: (q: { status?: JobStatus; limit: number; offset: number }, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ limit: String(q.limit), offset: String(q.offset) });
+    if (q.status) params.set("status", q.status);
+    return request<JobPage>(`/api/jobs?${params}`, { signal });
+  },
+
+  enqueue: (job: NewJobInput) =>
+    request<Job>("/api/jobs", { method: "POST", body: JSON.stringify(job) }),
+
+  cancel: (id: string) => request<Job>(`/api/jobs/${id}/cancel`, { method: "POST" }),
+
+  retry: (id: string) => request<Job>(`/api/jobs/${id}/retry`, { method: "POST" }),
+};

@@ -8,7 +8,19 @@ export type JobStatus =
   | "claimed"
   | "succeeded"
   | "failed"
-  | "dead_letter";
+  | "dead_letter"
+  | "cancelled"; // user-initiated, from pending only (migration 0003)
+
+// Single source of truth for iterating statuses (stats, validation).
+// `satisfies` makes the compiler fail if this list and JobStatus drift.
+export const JOB_STATUSES = [
+  "pending",
+  "claimed",
+  "succeeded",
+  "failed",
+  "dead_letter",
+  "cancelled",
+] as const satisfies readonly JobStatus[];
 
 // Mirrors the `jobs` table row exactly, column for column.
 export interface Job {
@@ -46,3 +58,32 @@ export interface NewJob {
   runAt?: Date; // omitted means "now"
   maxAttempts?: number;
 }
+
+// `satisfies` above only proves every listed value is a real status;
+// this proves the reverse (no status was left out of the list).
+type MissingStatuses = Exclude<JobStatus, (typeof JOB_STATUSES)[number]>;
+const _allStatusesListed: [MissingStatuses] extends [never] ? true : never = true;
+void _allStatusesListed;
+
+export type JobStats = Record<JobStatus, number>;
+
+export interface ListJobsQuery {
+  status?: JobStatus;
+  limit: number;
+  offset: number;
+}
+
+export interface JobPage {
+  jobs: Job[];
+  total: number; // count matching the filter, ignoring limit/offset
+}
+
+// Result of a user-initiated state transition (cancel, retry). These
+// can legitimately fail for two different reasons the caller needs to
+// tell apart: the job doesn't exist (404) vs. it exists but is in the
+// wrong state for this transition (409). A plain `Job | null` would
+// collapse those.
+export type TransitionResult =
+  | { ok: true; job: Job }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "invalid_state"; currentStatus: JobStatus };

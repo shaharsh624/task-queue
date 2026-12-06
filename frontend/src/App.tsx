@@ -1,0 +1,158 @@
+import { useEffect, useState } from "react";
+import { api } from "./api";
+import { EnqueueForm } from "./components/EnqueueForm";
+import { JobsTable } from "./components/JobsTable";
+import { StatTiles } from "./components/StatTiles";
+import type { JobStatus } from "./types";
+import { usePolling } from "./usePolling";
+
+const PAGE_SIZE = 50;
+const POLL_MS = 2000;
+
+export function App() {
+  const [status, setStatus] = useState<JobStatus | undefined>(undefined);
+  const [offset, setOffset] = useState(0);
+  const [live, setLive] = useState(true);
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
+  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  // Stats and the job page are fetched together so the tile counts and
+  // the table always come from the same poll tick.
+  const { data, error, lastUpdated, refresh } = usePolling(
+    async (signal) => {
+      const [stats, page] = await Promise.all([
+        api.stats(signal),
+        api.listJobs({ status, limit: PAGE_SIZE, offset }, signal),
+      ]);
+      return { stats, page };
+    },
+    { intervalMs: POLL_MS, enabled: live, key: `${status ?? "all"}:${offset}` }
+  );
+
+  // Jobs move between statuses while you watch, so a filtered page can
+  // empty out from under you. Step back rather than strand the user on
+  // a blank page.
+  useEffect(() => {
+    if (data && data.page.jobs.length === 0 && offset > 0) {
+      setOffset(Math.max(0, Math.floor((data.page.total - 1) / PAGE_SIZE) * PAGE_SIZE));
+    }
+  }, [data, offset]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  function selectStatus(s: JobStatus | undefined) {
+    setStatus(s);
+    setOffset(0);
+  }
+
+  async function runAction(id: string, action: (id: string) => Promise<unknown>, label: string) {
+    setBusyIds((prev) => new Set(prev).add(id));
+    try {
+      await action(id);
+      setNotice({ kind: "ok", text: `${label} ${id.slice(0, 8)}` });
+    } catch (err) {
+      // Usually a 409: e.g. a worker claimed the job between the last
+      // poll and the click. The API's message says exactly that.
+      setNotice({ kind: "error", text: (err as Error).message });
+    } finally {
+      setBusyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      refresh();
+    }
+  }
+
+  const page = data?.page;
+  const now = lastUpdated?.getTime() ?? Date.now();
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div>
+          <h1>Task Queue</h1>
+          <p className="subtitle">Postgres-backed · SKIP LOCKED claims · lease-based ownership</p>
+        </div>
+        <div className="live">
+          <span className={`live-dot ${error ? "is-error" : live ? "is-live" : ""}`} />
+          <span className="live-text">
+            {error ? "Disconnected" : live ? "Live" : "Paused"}
+            {lastUpdated && <span className="muted"> · {lastUpdated.toLocaleTimeString()}</span>}
+          </span>
+          <button className="btn btn-small" onClick={() => setLive((l) => !l)}>
+            {live ? "Pause" : "Resume"}
+          </button>
+          <button className="btn btn-small" onClick={refresh}>
+            Refresh
+          </button>
+        </div>
+      </header>
+
+      {error && <div className="banner banner-error">{error}. Retrying every {POLL_MS / 1000}s.</div>}
+
+      <StatTiles stats={data?.stats ?? null} selected={status} onSelect={selectStatus} />
+
+      <div className="layout">
+        <section className="card jobs-card">
+          <div className="jobs-head">
+            <h2>Jobs</h2>
+            {page && (
+              <div className="pager">
+                <span className="muted">
+                  {page.total === 0
+                    ? "0 jobs"
+                    : `${page.offset + 1}–${page.offset + page.jobs.length} of ${page.total}`}
+                </span>
+                <button
+                  className="btn btn-small"
+                  disabled={offset === 0}
+                  onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                >
+                  Prev
+                </button>
+                <button
+                  className="btn btn-small"
+                  disabled={offset + PAGE_SIZE >= page.total}
+                  onClick={() => setOffset(offset + PAGE_SIZE)}
+                >
+                  Next
+                </button>
+              </div>
+            )}
+          </div>
+          {page ? (
+            <JobsTable
+              jobs={page.jobs}
+              now={now}
+              busyIds={busyIds}
+              onCancel={(id) => runAction(id, api.cancel, "Cancelled")}
+              onRetry={(id) => runAction(id, api.retry, "Re-queued")}
+            />
+          ) : (
+            <div className="empty">{error ? "Waiting for API…" : "Loading…"}</div>
+          )}
+        </section>
+
+        <aside>
+          <EnqueueForm
+            onEnqueued={(text) => {
+              setNotice({ kind: "ok", text });
+              refresh();
+            }}
+          />
+        </aside>
+      </div>
+
+      {notice && (
+        <div className={`toast toast-${notice.kind}`} role="status">
+          {notice.text}
+        </div>
+      )}
+    </div>
+  );
+}
