@@ -4,6 +4,7 @@ import { JOB_STATUSES, JobStatus, NewJob, TransitionResult } from "../job/types"
 import { InvalidScheduleError } from "../schedule/cron";
 import { NewSchedule } from "../schedule/types";
 import { Store } from "../store/store";
+import { renderPrometheus } from "./prometheus";
 
 // Thin HTTP layer over Store. The rule for this file: parse and
 // validate input, call exactly one Store method, map the result to a
@@ -22,6 +23,10 @@ import { Store } from "../store/store";
 //   PUT    /api/schedules/:name    { cronExpr, timezone?, jobType, payload?, priority?, maxAttempts?, enabled? }
 //   PATCH  /api/schedules/:name    { enabled }
 //   DELETE /api/schedules/:name
+//   GET  /api/jobs/:id/events      transition history, oldest first
+//   GET  /api/metrics?window=300   queue health snapshot (JSON)
+//   POST /api/dead-letter/replay   { jobType?, limit? }  bulk dead_letter -> pending
+//   GET  /metrics                  same snapshot, Prometheus text format
 
 export interface AppOptions {
   corsOrigin: string | string[];
@@ -60,6 +65,50 @@ export function createApp(store: Store, opts: AppOptions) {
       const job = await store.getById(parseJobId(req.params.id));
       if (!job) throw new HttpError(404, "job not found");
       res.json(job);
+    })
+  );
+
+  // Every job has at least one event (its insert, or the backfill row
+  // for jobs older than the history table), so an empty history means
+  // the job doesn't exist. One store call, no separate existence check.
+  app.get(
+    "/api/jobs/:id/events",
+    asyncHandler(async (req, res) => {
+      const events = await store.getJobEvents(parseJobId(req.params.id));
+      if (events.length === 0) throw new HttpError(404, "job not found");
+      res.json(events);
+    })
+  );
+
+  app.get(
+    "/api/metrics",
+    asyncHandler(async (req, res) => {
+      res.json(await store.getMetrics(parseWindow(req.query.window)));
+    })
+  );
+
+  app.post(
+    "/api/dead-letter/replay",
+    asyncHandler(async (req, res) => {
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof b !== "object" || Array.isArray(b)) throw new HttpError(400, "body must be a JSON object");
+      let jobType: string | undefined;
+      if (b.jobType !== undefined && b.jobType !== null && b.jobType !== "") {
+        if (typeof b.jobType !== "string") throw new HttpError(400, "jobType must be a string");
+        jobType = b.jobType;
+      }
+      const limit = parseIntInRange(b.limit, "limit", 1, 1000, 100);
+      const jobs = await store.replayDeadLetters({ jobType, limit });
+      res.json({ replayed: jobs.length, jobIds: jobs.map((j) => j.id) });
+    })
+  );
+
+  // Outside /api on purpose: /metrics is the conventional scrape path.
+  app.get(
+    "/metrics",
+    asyncHandler(async (req, res) => {
+      const text = renderPrometheus(await store.getMetrics(parseWindow(req.query.window)));
+      res.type("text/plain; version=0.0.4; charset=utf-8").send(text);
     })
   );
 
@@ -209,6 +258,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 function parseJobId(raw: string): string {
   if (!UUID_RE.test(raw)) throw new HttpError(400, "id must be a UUID");
   return raw;
+}
+
+function parseWindow(raw: unknown): number {
+  return parseIntInRange(raw, "window", 10, 24 * 3600, 300);
 }
 
 function parseStatus(raw: unknown): JobStatus | undefined {

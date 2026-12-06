@@ -1,4 +1,14 @@
-import type { Job, JobPage, JobStats, JobStatus, NewJobInput, Schedule, ScheduleInput } from "./types";
+import type {
+  Job,
+  JobEvent,
+  JobPage,
+  JobStats,
+  JobStatus,
+  NewJobInput,
+  QueueMetrics,
+  Schedule,
+  ScheduleInput,
+} from "./types";
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://localhost:3001";
 
@@ -58,4 +68,15 @@ export const api = {
 
   deleteSchedule: (name: string) =>
     request<null>(`/api/schedules/${encodeURIComponent(name)}`, { method: "DELETE" }),
+
+  jobEvents: (id: string, signal?: AbortSignal) => request<JobEvent[]>(`/api/jobs/${id}/events`, { signal }),
+
+  metrics: (windowSeconds: number, signal?: AbortSignal) =>
+    request<QueueMetrics>(`/api/metrics?window=${windowSeconds}`, { signal }),
+
+  replayDeadLetters: (input: { jobType?: string; limit: number }) =>
+    request<{ replayed: number; jobIds: string[] }>("/api/dead-letter/replay", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 };

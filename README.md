@@ -260,3 +260,36 @@ Prove it (no other workers, reapers or schedulers running, empty queue; ~25s):
 ```powershell
 npx ts-node src/test/scheduling.ts
 ```
+
+## Phase 7: history, metrics, dead-letter replay
+
+```powershell
+Get-Content migrations\0007_job_events.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+```
+
+Every job state transition is recorded in `job_events` by a database
+trigger, in the same transaction as the transition itself. Nothing in the
+application has to remember to log it, and a job's history always ends at
+its current status. The reaper marks its transitions as `lease_expired`,
+so a crashed worker is distinguishable from a failing handler.
+
+```powershell
+Invoke-RestMethod http://localhost:3001/api/jobs/<id>/events      # one job's history
+Invoke-RestMethod http://localhost:3001/api/metrics?window=300     # JSON snapshot
+Invoke-RestMethod http://localhost:3001/metrics                    # Prometheus text format
+Invoke-RestMethod -Method Post http://localhost:3001/api/dead-letter/replay -ContentType application/json -Body '{"jobType":"email.send","limit":100}'
+```
+
+Metrics are computed from the database at request time: job counts by
+status, transition counters, queue lag (age of the oldest due-but-unclaimed
+job), run-time p50/p95/p99 and rates over the window, and dead letters by
+type. Any API replica reports the same numbers.
+
+The dashboard shows a metrics strip, a dead-letter panel with per-type and
+"replay all" buttons, and a history timeline when you expand a job.
+
+Prove it (no other workers, reapers or schedulers running, empty queue; ~30s):
+
+```powershell
+npx ts-node src/test/observability.ts
+```

@@ -73,3 +73,45 @@ export interface ScheduleInput {
   jobType: string;
   payload?: unknown;
 }
+
+// ---- Phase 7 ----
+
+export type JobEventKind =
+  | "enqueued"
+  | "claimed"
+  | "succeeded"
+  | "retry_scheduled"
+  | "dead_lettered"
+  | "lease_expired"
+  | "cancelled"
+  | "replayed"
+  | "backfilled"
+  | "status_changed";
+
+export interface JobEvent {
+  id: number;
+  jobId: string;
+  event: JobEventKind;
+  fromStatus: JobStatus | null;
+  toStatus: JobStatus;
+  attempt: number;
+  workerId: string | null;
+  error: string | null;
+  durationMs: number | null;
+  at: string;
+}
+
+export interface QueueMetrics {
+  jobsByStatus: JobStats;
+  eventsTotal: Partial<Record<JobEventKind, number>>;
+  oldestReadySeconds: number;
+  window: {
+    seconds: number;
+    succeeded: number;
+    retried: number;
+    deadLettered: number;
+    leaseExpired: number;
+    runMs: { p50: number | null; p95: number | null; p99: number | null; count: number; sum: number };
+  };
+  deadLetterByType: { jobType: string; count: number }[];
+}

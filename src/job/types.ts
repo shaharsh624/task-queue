@@ -91,3 +91,60 @@ export type TransitionResult =
   | { ok: true; job: Job }
   | { ok: false; reason: "not_found" }
   | { ok: false; reason: "invalid_state"; currentStatus: JobStatus };
+
+// ---- Phase 7: history, metrics, DLQ replay ----
+
+// One row of a job's transition history (table job_events). Written by
+// a database trigger in the same transaction as the transition, so a
+// job's events always explain its current status.
+export type JobEventKind =
+  | "enqueued"
+  | "claimed"
+  | "succeeded"
+  | "retry_scheduled" // handler failed, requeued with backoff (fail())
+  | "dead_lettered" // handler failed terminally or ran out of attempts (fail())
+  | "lease_expired" // worker went silent; reaper requeued or dead-lettered it
+  | "cancelled"
+  | "replayed" // dead_letter -> pending by an operator
+  | "backfilled" // synthetic first event for jobs older than the history table
+  | "status_changed"; // any other transition (e.g. a manual UPDATE)
+
+export interface JobEvent {
+  id: number;
+  jobId: string;
+  event: JobEventKind;
+  fromStatus: JobStatus | null;
+  toStatus: JobStatus;
+  attempt: number;
+  workerId: string | null;
+  error: string | null;
+  durationMs: number | null; // for transitions out of 'claimed'
+  at: Date;
+}
+
+// A point-in-time snapshot, computed from the database, so every API
+// replica reports the same numbers and nothing resets on restart.
+export interface QueueMetrics {
+  jobsByStatus: JobStats;
+  // Monotonic totals per event kind since the history table began.
+  eventsTotal: Partial<Record<JobEventKind, number>>;
+  // Age of the oldest job that is pending AND due (run_at <= now):
+  // the queue's lag. 0 when nothing is waiting. Future-dated jobs don't
+  // count; they aren't late.
+  oldestReadySeconds: number;
+  window: {
+    seconds: number;
+    succeeded: number;
+    retried: number;
+    deadLettered: number;
+    leaseExpired: number;
+    // Run time of successful runs (claim -> succeeded) in the window.
+    runMs: { p50: number | null; p95: number | null; p99: number | null; count: number; sum: number };
+  };
+  deadLetterByType: { jobType: string; count: number }[];
+}
+
+export interface ReplayFilter {
+  jobType?: string; // only dead letters of this type; omitted = all types
+  limit: number; // at most this many per call (oldest dead letters first)
+}

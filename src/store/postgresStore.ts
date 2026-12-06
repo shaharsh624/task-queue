@@ -2,11 +2,15 @@ import { Pool, PoolClient } from "pg";
 import {
   JOB_STATUSES,
   Job,
+  JobEvent,
+  JobEventKind,
   JobPage,
   JobStats,
   JobStatus,
   ListJobsQuery,
   NewJob,
+  QueueMetrics,
+  ReplayFilter,
   TransitionResult,
 } from "../job/types";
 import { nextFireTime, validateSchedule } from "../schedule/cron";
@@ -220,29 +224,45 @@ export class PostgresStore implements Store {
   // running this when it went silent" is the first thing you want when
   // debugging a poison job. Ownership checks also require
   // status = 'claimed', so keeping them grants nothing.
+  //
+  // The sweep runs in a transaction only to tag it: the history trigger
+  // can't tell "lease expired" from "handler failed" by looking at the
+  // row (both are claimed -> pending), so the transaction-local
+  // taskqueue.event_cause says so. It is gone at COMMIT.
   async requeueExpiredLeases(): Promise<SweepResult> {
-    const { rows } = await this.pool.query(
-      `WITH swept AS (
-         UPDATE jobs
-         SET status = CASE WHEN attempts >= max_attempts
-                           THEN 'dead_letter'::job_status
-                           ELSE 'pending'::job_status END,
-             claimed_by = CASE WHEN attempts >= max_attempts THEN claimed_by END,
-             claimed_at = CASE WHEN attempts >= max_attempts THEN claimed_at END,
-             lease_expires_at = NULL,
-             last_error = CASE WHEN attempts >= max_attempts
-                               THEN format('lease expired on final attempt (%s/%s): worker likely crashed; dead-lettered',
-                                           attempts, max_attempts)
-                               ELSE 'lease expired: worker did not complete or heartbeat in time' END,
-             updated_at = now()
-         WHERE status = 'claimed' AND lease_expires_at < now()
-         RETURNING status
-       )
-       SELECT count(*) FILTER (WHERE status = 'pending')::int     AS requeued,
-              count(*) FILTER (WHERE status = 'dead_letter')::int AS dead_lettered
-       FROM swept`
-    );
-    return { requeued: rows[0].requeued, deadLettered: rows[0].dead_lettered };
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT set_config('taskqueue.event_cause', 'lease_expired', true)`);
+      const { rows } = await client.query(
+        `WITH swept AS (
+           UPDATE jobs
+           SET status = CASE WHEN attempts >= max_attempts
+                             THEN 'dead_letter'::job_status
+                             ELSE 'pending'::job_status END,
+               claimed_by = CASE WHEN attempts >= max_attempts THEN claimed_by END,
+               claimed_at = CASE WHEN attempts >= max_attempts THEN claimed_at END,
+               lease_expires_at = NULL,
+               last_error = CASE WHEN attempts >= max_attempts
+                                 THEN format('lease expired on final attempt (%s/%s): worker likely crashed; dead-lettered',
+                                             attempts, max_attempts)
+                                 ELSE 'lease expired: worker did not complete or heartbeat in time' END,
+               updated_at = now()
+           WHERE status = 'claimed' AND lease_expires_at < now()
+           RETURNING status
+         )
+         SELECT count(*) FILTER (WHERE status = 'pending')::int     AS requeued,
+                count(*) FILTER (WHERE status = 'dead_letter')::int AS dead_lettered
+         FROM swept`
+      );
+      await client.query("COMMIT");
+      return { requeued: rows[0].requeued, deadLettered: rows[0].dead_lettered };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async runEffectOnce<T>(
@@ -517,17 +537,95 @@ export class PostgresStore implements Store {
     // Claim columns are already NULL-irrelevant for a dead_letter row,
     // but clear them anyway so the row looks exactly like a fresh
     // pending job to claim() and to anyone reading it.
-    return this.transition(
-      jobId,
-      "dead_letter",
-      `status = 'pending',
-       attempts = 0,
-       run_at = now(),
-       claimed_by = NULL,
-       claimed_at = NULL,
-       lease_expires_at = NULL,
-       updated_at = now()`
+    return this.transition(jobId, "dead_letter", REPLAY_SET);
+  }
+
+  // ---- Observability (Phase 7) ----
+
+  async getJobEvents(jobId: string): Promise<JobEvent[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM job_events WHERE job_id = $1 ORDER BY id`,
+      [jobId]
     );
+    return rows.map(rowToJobEvent);
+  }
+
+  async getMetrics(windowSeconds: number): Promise<QueueMetrics> {
+    // Independent read-only queries, run concurrently. They may see
+    // slightly different instants under load; fine for metrics.
+    const [stats, totals, lag, win, dlq] = await Promise.all([
+      this.getStats(),
+      // A full count per kind. Fine at this scale; at millions of events
+      // this wants a rollup table or retention (not built).
+      this.pool.query(`SELECT event, count(*)::bigint AS n FROM job_events GROUP BY event`),
+      this.pool.query(
+        `SELECT coalesce(extract(epoch FROM now() - min(run_at)), 0)::float8 AS s
+         FROM jobs WHERE status = 'pending' AND run_at <= now()`
+      ),
+      this.pool.query(
+        `SELECT count(*) FILTER (WHERE event = 'succeeded')::int       AS succeeded,
+                count(*) FILTER (WHERE event = 'retry_scheduled')::int AS retried,
+                count(*) FILTER (WHERE event = 'dead_lettered'
+                                    OR (event = 'lease_expired' AND to_status = 'dead_letter'))::int AS dead_lettered,
+                count(*) FILTER (WHERE event = 'lease_expired')::int   AS lease_expired,
+                percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE event = 'succeeded') AS p50,
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE event = 'succeeded') AS p95,
+                percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE event = 'succeeded') AS p99,
+                coalesce(sum(duration_ms) FILTER (WHERE event = 'succeeded'), 0)::float8 AS run_sum
+         FROM job_events
+         WHERE at > now() - $1 * interval '1 second'`,
+        [windowSeconds]
+      ),
+      this.pool.query(
+        `SELECT job_type, count(*)::int AS n FROM jobs WHERE status = 'dead_letter'
+         GROUP BY job_type ORDER BY n DESC, job_type LIMIT 20`
+      ),
+    ]);
+
+    const eventsTotal: Partial<Record<JobEventKind, number>> = {};
+    for (const r of totals.rows) eventsTotal[r.event as JobEventKind] = Number(r.n);
+    const w = win.rows[0];
+    const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+
+    return {
+      jobsByStatus: stats,
+      eventsTotal,
+      oldestReadySeconds: Number(lag.rows[0].s),
+      window: {
+        seconds: windowSeconds,
+        succeeded: w.succeeded,
+        retried: w.retried,
+        deadLettered: w.dead_lettered,
+        leaseExpired: w.lease_expired,
+        runMs: { p50: num(w.p50), p95: num(w.p95), p99: num(w.p99), count: w.succeeded, sum: Number(w.run_sum) },
+      },
+      deadLetterByType: dlq.rows.map((r) => ({ jobType: r.job_type, count: r.n })),
+    };
+  }
+
+  // One statement. The subquery picks dead letters and row-locks them
+  // with SKIP LOCKED, so a concurrent replay picks DIFFERENT rows instead
+  // of the same ones. The outer `status = 'dead_letter'` is re-checked
+  // against the latest row version, so even a row that was replayed and
+  // already claimed by a worker between the two can't be reset again.
+  // Without both, two operators clicking "replay all" together would
+  // each reset the same jobs, and the second reset could yank a job back
+  // to pending from under the worker running it.
+  async replayDeadLetters({ jobType, limit }: ReplayFilter): Promise<Job[]> {
+    const { rows } = await this.pool.query(
+      `UPDATE jobs SET ${REPLAY_SET}
+       WHERE id IN (
+         SELECT id FROM jobs
+         WHERE status = 'dead_letter' AND ($1::text IS NULL OR job_type = $1)
+         ORDER BY updated_at, id
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED
+       )
+       AND status = 'dead_letter'
+       RETURNING *`,
+      [jobType ?? null, limit]
+    );
+    return rows.map(rowToJob);
   }
 
   // Compare-and-set on status. The single UPDATE ... WHERE status =
@@ -558,6 +656,18 @@ export class PostgresStore implements Store {
     return { ok: false, reason: "invalid_state", currentStatus: current.rows[0].status };
   }
 }
+
+// dead_letter -> pending with a fresh attempt budget, runnable now.
+// Claim columns are cleared so the row looks exactly like a fresh
+// pending job to claim() and to anyone reading it. last_error is kept:
+// it's why the job died, and the history table has the rest.
+const REPLAY_SET = `status = 'pending',
+       attempts = 0,
+       run_at = now(),
+       claimed_by = NULL,
+       claimed_at = NULL,
+       lease_expires_at = NULL,
+       updated_at = now()`;
 
 // Centralizes the DB row -> Job mapping (snake_case columns -> camelCase
 // fields) so every method above doesn't repeat this translation.
@@ -594,6 +704,21 @@ async function insertJob(db: Queryable, newJob: NewJob): Promise<{ job: Job; ins
     [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts, delayMs]
   );
   return { job: rowToJob(rows[0]), inserted: rows[0].inserted };
+}
+
+function rowToJobEvent(row: any): JobEvent {
+  return {
+    id: Number(row.id), // bigserial arrives as a string from pg
+    jobId: row.job_id,
+    event: row.event,
+    fromStatus: row.from_status,
+    toStatus: row.to_status,
+    attempt: row.attempt,
+    workerId: row.worker_id,
+    error: row.error,
+    durationMs: row.duration_ms,
+    at: row.at,
+  };
 }
 
 function rowToSchedule(row: any): Schedule {

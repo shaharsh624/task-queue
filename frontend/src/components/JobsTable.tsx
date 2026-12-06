@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import { STATUS_LABEL, relative, shortId } from "../format";
 import type { Job } from "../types";
+import { JobHistory } from "./JobHistory";
 
 export function JobsTable({
   jobs,
@@ -114,6 +115,10 @@ function JobDetail({ job, now }: { job: Job; now: number }) {
       <div>
         <div className="detail-label">Payload</div>
         <pre className="payload">{JSON.stringify(job.payload, null, 2)}</pre>
+      </div>
+      <div className="detail-history">
+        <div className="detail-label">History</div>
+        <JobHistory jobId={job.id} version={job.updatedAt} />
       </div>
     </div>
   );

@@ -24,3 +24,18 @@ export function relative(iso: string | null, now: number): string {
 export function shortId(id: string): string {
   return id.slice(0, 8);
 }
+
+// 150 -> "150ms", 2300 -> "2.3s", 64000 -> "1m 4s".
+export function duration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  const m = Math.floor(ms / 60_000);
+  if (m < 60) return `${m}m ${Math.round((ms % 60_000) / 1000)}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+export function clockTime(iso: string): string {
+  const d = new Date(iso);
+  return `${d.toLocaleTimeString([], { hour12: false })}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+}

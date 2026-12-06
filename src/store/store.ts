@@ -1,4 +1,14 @@
-import { Job, JobPage, JobStats, ListJobsQuery, NewJob, TransitionResult } from "../job/types";
+import {
+  Job,
+  JobEvent,
+  JobPage,
+  JobStats,
+  ListJobsQuery,
+  NewJob,
+  QueueMetrics,
+  ReplayFilter,
+  TransitionResult,
+} from "../job/types";
 import { FiredSlot, NewSchedule, Schedule } from "../schedule/types";
 
 // The persistence contract for the task queue. Nothing in this file
@@ -146,5 +156,24 @@ export interface Store {
   // not replayed. Safe to call from several schedulers at once (due rows
   // are locked with SKIP LOCKED, and the idempotency key backs it up).
   fireDueSchedules(limit: number): Promise<FiredSlot[]>;
+
+  // ---- Observability (Phase 7) ----
+
+  // The job's transition history, oldest first. Recorded atomically with
+  // each transition, so the last event's toStatus is always the job's
+  // current status. Empty if the job doesn't exist.
+  getJobEvents(jobId: string): Promise<JobEvent[]>;
+
+  // Queue health snapshot; `windowSeconds` bounds the rate and latency
+  // figures (e.g. 300 = last 5 minutes).
+  getMetrics(windowSeconds: number): Promise<QueueMetrics>;
+
+  // Bulk dead_letter -> pending, same reset as retryDeadLetter (fresh
+  // attempt budget, run now). Each dead letter is replayed by exactly
+  // one call even when several run concurrently: rows are taken with
+  // SKIP LOCKED and re-checked, so a second operator clicking "replay
+  // all" at the same moment gets the REST, never the same jobs again.
+  // Returns the replayed jobs.
+  replayDeadLetters(filter: ReplayFilter): Promise<Job[]>;
 }
 

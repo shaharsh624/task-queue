@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { DeadLetterPanel } from "./components/DeadLetterPanel";
 import { EnqueueForm } from "./components/EnqueueForm";
 import { JobsTable } from "./components/JobsTable";
+import { MetricsStrip } from "./components/MetricsStrip";
 import { SchedulesPanel } from "./components/SchedulesPanel";
 import { StatTiles } from "./components/StatTiles";
 import type { JobStatus } from "./types";
@@ -9,6 +11,7 @@ import { usePolling } from "./usePolling";
 
 const PAGE_SIZE = 50;
 const POLL_MS = 2000;
+const METRICS_WINDOW_S = 300;
 
 export function App() {
   const [status, setStatus] = useState<JobStatus | undefined>(undefined);
@@ -21,12 +24,13 @@ export function App() {
   // the table always come from the same poll tick.
   const { data, error, lastUpdated, refresh } = usePolling(
     async (signal) => {
-      const [stats, page, schedules] = await Promise.all([
+      const [stats, page, schedules, metrics] = await Promise.all([
         api.stats(signal),
         api.listJobs({ status, limit: PAGE_SIZE, offset }, signal),
         api.schedules(signal),
+        api.metrics(METRICS_WINDOW_S, signal),
       ]);
-      return { stats, page, schedules };
+      return { stats, page, schedules, metrics };
     },
     { intervalMs: POLL_MS, enabled: live, key: `${status ?? "all"}:${offset}` }
   );
@@ -98,6 +102,7 @@ export function App() {
       {error && <div className="banner banner-error">{error}. Retrying every {POLL_MS / 1000}s.</div>}
 
       <StatTiles stats={data?.stats ?? null} selected={status} onSelect={selectStatus} />
+      <MetricsStrip metrics={data?.metrics ?? null} />
 
       <div className="layout">
         <section className="card jobs-card">
@@ -144,6 +149,13 @@ export function App() {
           <EnqueueForm
             onEnqueued={(text) => {
               setNotice({ kind: "ok", text });
+              refresh();
+            }}
+          />
+          <DeadLetterPanel
+            byType={data?.metrics.deadLetterByType ?? null}
+            onChanged={(msg) => {
+              setNotice(msg);
               refresh();
             }}
           />
