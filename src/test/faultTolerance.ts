@@ -1,8 +1,6 @@
-import { ChildProcess, spawn } from "child_process";
-import path from "path";
 import { Pool } from "pg";
-import { Job } from "../job/types";
 import { PostgresStore } from "../store/postgresStore";
+import { createChecker, DB_URL, kill, killAll, requireEmptyQueue, startProcess, waitFor } from "./harness";
 
 // Phase 3 proof: crash recovery via leases + reaper, and heartbeats
 // keeping slow-but-alive workers from being reaped.
@@ -25,89 +23,22 @@ import { PostgresStore } from "../store/postgresStore";
 // Usage:
 //   npx ts-node src/test/faultTolerance.ts
 
-const DB_URL =
-  process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue";
-
-const ROOT = path.resolve(__dirname, "../..");
-const children = new Set<ChildProcess>();
-let failures = 0;
-
-function check(name: string, cond: boolean, detail?: unknown) {
-  if (cond) console.log(`  ok   ${name}`);
-  else {
-    failures++;
-    console.log(`  FAIL ${name}`, detail === undefined ? "" : JSON.stringify(detail));
-  }
-}
-
-// Spawns node directly (no npx, no shell) so child.pid IS the worker's
-// pid, the worker id is predictable (`worker-<pid>`), and SIGKILL hits
-// the real process. On Windows, SIGKILL maps to TerminateProcess: no
-// cleanup, no finally blocks, same as kill -9.
-function startProcess(label: string, script: string, env: Record<string, string>): ChildProcess {
-  const child = spawn(process.execPath, ["-r", "ts-node/register", script], {
-    cwd: ROOT,
-    env: { ...process.env, TS_NODE_TRANSPILE_ONLY: "true", ...env },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  children.add(child);
-  child.on("exit", () => children.delete(child));
-  const prefix = (chunk: Buffer) =>
-    chunk
-      .toString()
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .forEach((line) => console.log(`        [${label}] ${line}`));
-  child.stdout!.on("data", prefix);
-  child.stderr!.on("data", prefix);
-  return child;
-}
-
-function kill(child: ChildProcess): Promise<void> {
-  return new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) return resolve();
-    child.once("exit", () => resolve());
-    child.kill("SIGKILL");
-  });
-}
-
-async function waitFor(
-  store: PostgresStore,
-  jobId: string,
-  pred: (j: Job) => boolean,
-  timeoutMs: number
-): Promise<Job | null> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const job = await store.getById(jobId);
-    if (job && pred(job)) return job;
-    await sleep(100);
-  }
-  return null;
-}
-
+const checker = createChecker();
+const { check } = checker;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   const pool = new Pool({ connectionString: DB_URL });
   const store = new PostgresStore(pool);
 
-  const { rows } = await pool.query(
-    `SELECT count(*)::int AS n FROM jobs WHERE status IN ('pending', 'claimed')`
-  );
-  if (rows[0].n > 0) {
-    console.error(
-      `refusing to run: ${rows[0].n} pending/claimed job(s) already in the queue would compete with the test jobs`
-    );
-    process.exit(1);
-  }
+  await requireEmptyQueue(pool);
 
   const tag = `fault-${Date.now()}`;
 
   // ---------------------------------------------------------------- A
   console.log("scenario A: kill -9 a worker mid-job");
   const LEASE_A = 3_000;
-  const jobA = await store.enqueue({ jobType: `${tag}.kill`, payload: { scenario: "A" } });
+  const jobA = await store.enqueue({ jobType: "example.job", payload: { scenario: "A", tag } });
 
   const workerA = startProcess("worker A", "src/worker.ts", {
     LEASE_DURATION_MS: String(LEASE_A),
@@ -163,7 +94,7 @@ async function main() {
   console.log("scenario B: slow-but-alive worker is NOT reaped (heartbeat)");
   const LEASE_B = 2_000;
   const PROCESS_B = 7_000;
-  const jobB = await store.enqueue({ jobType: `${tag}.slow`, payload: { scenario: "B" } });
+  const jobB = await store.enqueue({ jobType: "example.job", payload: { scenario: "B", tag } });
 
   const workerC = startProcess("worker C", "src/worker.ts", {
     LEASE_DURATION_MS: String(LEASE_B),
@@ -182,13 +113,9 @@ async function main() {
   await kill(reaper);
   await pool.end();
 
+  const failures = checker.failures;
   console.log(failures === 0 ? "\n✅ PASS — Phase 3 fault tolerance verified." : `\n❌ FAIL — ${failures} check(s) failed.`);
   process.exitCode = failures === 0 ? 0 : 1;
-}
-
-// Never leave workers or a reaper running behind us, pass or fail.
-async function cleanup() {
-  await Promise.all([...children].map(kill));
 }
 
 main()
@@ -196,4 +123,4 @@ main()
     console.error("fault test crashed:", err);
     process.exitCode = 1;
   })
-  .finally(cleanup);
+  .finally(killAll);

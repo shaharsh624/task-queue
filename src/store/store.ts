@@ -22,6 +22,11 @@ export class LeaseLostError extends Error {
   }
 }
 
+export interface SweepResult {
+  requeued: number;
+  deadLettered: number;
+}
+
 export interface Store {
   // Durably persists a new job. If idempotencyKey matches an existing
   // job, returns that existing job instead of creating a duplicate.
@@ -51,10 +56,11 @@ export interface Store {
     retryable: boolean
   ): Promise<void>;
 
-  // Finds all CLAIMED jobs whose lease has expired and returns them to
-  // PENDING. This is what the reaper calls on a timer. Returns the
-  // count requeued.
-  requeueExpiredLeases(): Promise<number>;
+  // Sweeps CLAIMED jobs whose lease has expired: requeues them, or
+  // dead-letters them if the expired run was their last permitted
+  // attempt (attempts >= maxAttempts). This is what the reaper calls on
+  // a timer.
+  requeueExpiredLeases(): Promise<SweepResult>;
 
   // Fetches a single job for status queries.
   getById(jobId: string): Promise<Job | null>;

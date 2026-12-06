@@ -9,7 +9,7 @@ import {
   NewJob,
   TransitionResult,
 } from "../job/types";
-import { LeaseLostError, Store } from "./store";
+import { LeaseLostError, Store, SweepResult } from "./store";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 
@@ -217,23 +217,49 @@ export class PostgresStore implements Store {
     }
   }
 
-  // Finds all CLAIMED jobs whose lease has expired and returns them to
-  // PENDING. This does NOT go through fail() — an expired lease isn't
-  // a reported failure, it's the ABSENCE of any report at all (the
-  // worker might be dead, or just slow — we can't tell, and don't need
-  // to for correctness).
-  async requeueExpiredLeases(): Promise<number> {
-    const result = await this.pool.query(
-      `UPDATE jobs
-       SET status = 'pending',
-           claimed_by = NULL,
-           claimed_at = NULL,
-           lease_expires_at = NULL,
-           last_error = 'lease expired: worker did not complete or heartbeat in time',
-           updated_at = now()
-       WHERE status = 'claimed' AND lease_expires_at < now()`
+  // Sweeps CLAIMED jobs whose lease has expired. This does NOT go
+  // through fail(): an expired lease isn't a reported failure, it's the
+  // ABSENCE of any report (the worker might be dead, or just slow; we
+  // can't tell, and don't need to for correctness).
+  //
+  // But the attempt it consumed is real: claim() incremented `attempts`
+  // when the run started. So a job whose final permitted attempt expired
+  // is dead-lettered instead of requeued. Without this, a poison job
+  // (one that crashes every worker that runs it) cycles
+  // claim -> crash -> expire -> requeue forever, taking a worker down
+  // each lap, since fail() and its budget check are never reached.
+  //
+  // One statement, so per row the requeue-or-dead-letter choice and the
+  // write are atomic, and concurrent reapers still can't double-process
+  // a row (the loser re-checks status = 'claimed' and skips it).
+  //
+  // On dead-letter, claimed_by/claimed_at are kept: "which worker was
+  // running this when it went silent" is the first thing you want when
+  // debugging a poison job. Ownership checks also require
+  // status = 'claimed', so keeping them grants nothing.
+  async requeueExpiredLeases(): Promise<SweepResult> {
+    const { rows } = await this.pool.query(
+      `WITH swept AS (
+         UPDATE jobs
+         SET status = CASE WHEN attempts >= max_attempts
+                           THEN 'dead_letter'::job_status
+                           ELSE 'pending'::job_status END,
+             claimed_by = CASE WHEN attempts >= max_attempts THEN claimed_by END,
+             claimed_at = CASE WHEN attempts >= max_attempts THEN claimed_at END,
+             lease_expires_at = NULL,
+             last_error = CASE WHEN attempts >= max_attempts
+                               THEN format('lease expired on final attempt (%s/%s): worker likely crashed; dead-lettered',
+                                           attempts, max_attempts)
+                               ELSE 'lease expired: worker did not complete or heartbeat in time' END,
+             updated_at = now()
+         WHERE status = 'claimed' AND lease_expires_at < now()
+         RETURNING status
+       )
+       SELECT count(*) FILTER (WHERE status = 'pending')::int     AS requeued,
+              count(*) FILTER (WHERE status = 'dead_letter')::int AS dead_lettered
+       FROM swept`
     );
-    return result.rowCount ?? 0;
+    return { requeued: rows[0].requeued, deadLettered: rows[0].dead_lettered };
   }
 
   async getById(jobId: string): Promise<Job | null> {

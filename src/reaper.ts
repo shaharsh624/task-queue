@@ -3,7 +3,8 @@ import { PostgresStore } from "./store/postgresStore";
 
 // The reaper: the only thing that turns "a worker went silent" into
 // "the job runs again". Every REAPER_INTERVAL_MS it moves claimed jobs
-// whose lease has lapsed back to pending.
+// whose lease has lapsed back to pending, or to dead_letter if that was
+// their last permitted attempt (poison-job protection).
 //
 // It does not know or care WHY a lease lapsed (crashed process, kill -9,
 // network partition, a worker frozen in a GC pause). From the queue's
@@ -50,9 +51,14 @@ async function main() {
   // LEASE_DURATION_MS + REAPER_INTERVAL_MS (+ the next worker's poll).
   while (!stopping) {
     try {
-      const requeued = await store.requeueExpiredLeases();
+      const { requeued, deadLettered } = await store.requeueExpiredLeases();
       if (requeued > 0) {
         console.log(`requeued ${requeued} job(s) with expired leases`);
+      }
+      if (deadLettered > 0) {
+        // Each of these took a worker down (or outran its lease) on
+        // every permitted attempt. Worth an alert in a real deployment.
+        console.log(`dead-lettered ${deadLettered} job(s): lease expired on final attempt (possible poison job)`);
       }
     } catch (err) {
       // A failed sweep is harmless: nothing changed, and the next sweep

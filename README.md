@@ -176,3 +176,21 @@ Scenario A kills a worker with SIGKILL mid-job, checks the job stays
 stuck with no reaper (control), then starts the reaper and checks a
 fresh worker finishes it with `attempts = 2`. Scenario B runs a job for
 3.5x its lease and checks heartbeats keep it at `attempts = 1`.
+
+## Phase 4: retries, terminal errors, poison jobs
+
+Handlers live in `src/handlers/` and are looked up by `jobType`. A
+handler throws `TerminalError` when retrying can't help; anything else it
+throws is retried with exponential backoff (4s, 8s, 16s, ... + jitter)
+until `max_attempts`, then dead-lettered. A job type with no handler is
+dead-lettered on its first attempt.
+
+A job that crashes every worker that runs it (a "poison job") is
+dead-lettered by the reaper once its final attempt's lease expires,
+instead of taking workers down forever.
+
+Prove it (no other workers or reapers running, empty queue; takes ~40s):
+
+```powershell
+npx ts-node src/test/retryPolicy.ts
+```

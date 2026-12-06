@@ -1,7 +1,10 @@
 import { Pool } from "pg";
+import { registry, TerminalError } from "./handlers";
+import { Job } from "./job/types";
 import { PostgresStore } from "./store/postgresStore";
 import { LeaseLostError, Store } from "./store/store";
 import { logProcessed } from "./test/processedLog";
+import { sleep } from "./util/sleep";
 
 const DB_URL =
   process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue";
@@ -26,7 +29,6 @@ const HEARTBEAT_INTERVAL_MS = envInt(
   100
 );
 const POLL_INTERVAL_MS = envInt("POLL_INTERVAL_MS", 1_000, 10);
-const PROCESS_TIME_MS = envInt("PROCESS_TIME_MS", 500, 0);
 
 if (HEARTBEAT_INTERVAL_MS >= LEASE_DURATION_MS) {
   console.error(
@@ -42,7 +44,8 @@ async function main() {
 
   const workerId = `worker-${process.pid}`;
   console.log(
-    `starting worker ${workerId} (lease=${LEASE_DURATION_MS}ms, heartbeat=${HEARTBEAT_INTERVAL_MS}ms)`
+    `starting worker ${workerId} (lease=${LEASE_DURATION_MS}ms, heartbeat=${HEARTBEAT_INTERVAL_MS}ms, ` +
+      `handlers=${registry.types().join(",")})`
   );
 
   // The core worker loop. This is the one place where Node's
@@ -84,7 +87,7 @@ async function main() {
     );
 
     try {
-      await runClaimedJob(store, pool, workerId, job.id, job.jobType, job.payload);
+      await runClaimedJob(store, pool, workerId, job);
     } catch (err) {
       // Reaching here means a store call (complete/fail) hit a DB error.
       // The job is still claimed by us; if we can't report, the lease
@@ -97,19 +100,13 @@ async function main() {
 // Runs one claimed job with a heartbeat alongside, then records the
 // outcome. The ownership rule throughout: once we learn the lease is
 // gone, we write NOTHING about this job. Someone else may own it now.
-async function runClaimedJob(
-  store: Store,
-  pool: Pool,
-  workerId: string,
-  jobId: string,
-  jobType: string,
-  payload: unknown
-): Promise<void> {
+async function runClaimedJob(store: Store, pool: Pool, workerId: string, job: Job): Promise<void> {
+  const jobId = job.id;
   const heartbeat = startHeartbeat(store, jobId, workerId);
 
   let handlerError: unknown = null;
   try {
-    await processJob(jobType, payload, heartbeat.signal);
+    await dispatch(job, heartbeat.signal);
   } catch (err) {
     handlerError = err;
   } finally {
@@ -129,9 +126,13 @@ async function runClaimedJob(
       if (STRESS_TEST_LOG) await logProcessed(pool, jobId, workerId);
       console.log(`completed job ${jobId}`);
     } else {
+      // Retryable unless the handler explicitly said otherwise. fail()
+      // owns the rest of the policy: backoff while attempts remain,
+      // dead-letter when they're spent or the error is terminal.
+      const retryable = !(handlerError instanceof TerminalError);
       const message = handlerError instanceof Error ? handlerError.message : String(handlerError);
-      console.log(`job ${jobId} failed: ${message}`);
-      await store.fail(jobId, workerId, message, /* retryable */ true);
+      console.log(`job ${jobId} failed (${retryable ? "retryable" : "terminal"}): ${message}`);
+      await store.fail(jobId, workerId, message, retryable);
     }
   } catch (err) {
     // The lease can still lapse between the last heartbeat and this
@@ -184,27 +185,20 @@ function startHeartbeat(store: Store, jobId: string, workerId: string) {
   };
 }
 
-// Stand-in for real job handler dispatch. Throwing here simulates a
-// failed job — useful for manually testing the retry/dead-letter path
-// before a real handler registry exists. Honors `signal` so a job whose
-// lease was lost stops doing work instead of running to completion.
-async function processJob(jobType: string, payload: unknown, signal: AbortSignal): Promise<void> {
-  console.log(`processing ${jobType} with payload ${JSON.stringify(payload)}`);
-  await sleep(PROCESS_TIME_MS, signal); // simulate work
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(t);
-        reject(signal.reason);
-      },
-      { once: true }
-    );
+// Looks up and runs the handler for this job's type. A missing handler
+// is terminal: retrying can't make one appear, and burning the retry
+// budget on backoff would only delay the dead-letter by minutes.
+async function dispatch(job: Job, signal: AbortSignal): Promise<void> {
+  const handler = registry.get(job.jobType);
+  if (!handler) {
+    throw new TerminalError(`no handler registered for job type '${job.jobType}'`);
+  }
+  console.log(`processing ${job.jobType} with payload ${JSON.stringify(job.payload)}`);
+  await handler(job.payload, {
+    jobId: job.id,
+    attempt: job.attempts,
+    maxAttempts: job.maxAttempts,
+    signal,
   });
 }
 
