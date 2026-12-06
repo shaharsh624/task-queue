@@ -56,6 +56,10 @@ export interface NewJob {
   priority?: number; // optional — defaults applied in the store layer
   idempotencyKey?: string | null;
   runAt?: Date; // omitted means "now"
+  // Alternative to runAt: run this many ms from now, measured on the
+  // DATABASE clock (runAt is whatever clock the caller has). Mutually
+  // exclusive with runAt.
+  delayMs?: number;
   maxAttempts?: number;
 }
 

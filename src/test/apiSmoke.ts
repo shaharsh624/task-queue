@@ -107,6 +107,41 @@ async function main() {
   const conflicts = results.filter((r) => r.status === 409).length;
   check("10 parallel cancels -> exactly 1 x 200 and 9 x 409", wins === 1 && conflicts === 9, { wins, conflicts });
 
+  console.log("delayed jobs");
+  const delayed = await call("POST", "/api/jobs", { jobType: `${tag}.delayed`, delayMs: 60_000 });
+  check(
+    "delayMs -> 201, run_at = created_at + delay (DB clock)",
+    delayed.status === 201 &&
+      new Date(delayed.json.runAt).getTime() - new Date(delayed.json.createdAt).getTime() === 60_000,
+    delayed.json
+  );
+  await call("POST", `/api/jobs/${delayed.json.id}/cancel`);
+  check(
+    "runAt and delayMs together -> 400",
+    (await call("POST", "/api/jobs", { jobType: "x", delayMs: 5, runAt: new Date().toISOString() })).status === 400
+  );
+
+  console.log("schedules");
+  const sname = `${tag}-sched`;
+  const badCron = await call("PUT", `/api/schedules/${sname}`, { cronExpr: "61 * * * *", jobType: "example.job" });
+  check("invalid cron -> 400 with the parser's reason", badCron.status === 400 && /61/.test(badCron.json?.error), badCron.json);
+  const badTz = await call("PUT", `/api/schedules/${sname}`, { cronExpr: "* * * * *", timezone: "Mars/Olympus", jobType: "example.job" });
+  check("unknown timezone -> 400", badTz.status === 400, badTz.json);
+  check("bad schedule name -> 400", (await call("PUT", "/api/schedules/bad%20name!", { cronExpr: "* * * * *", jobType: "x" })).status === 400);
+  const yearly = { cronExpr: "0 0 1 1 *", jobType: "example.job", payload: { tag } };
+  const put1 = await call("PUT", `/api/schedules/${sname}`, yearly);
+  check("PUT schedule -> 200, enabled, next run Jan 1", put1.status === 200 && put1.json.enabled && /-01-01T00:00:00/.test(put1.json.nextRunAt), put1.json);
+  const put2 = await call("PUT", `/api/schedules/${sname}`, yearly);
+  check("PUT same definition again is a no-op (same id, same next run)", put2.json?.id === put1.json.id && put2.json.nextRunAt === put1.json.nextRunAt, put2.json);
+  const listedS = await call("GET", "/api/schedules");
+  check("GET /api/schedules lists it", listedS.status === 200 && listedS.json.some((x: any) => x.name === sname));
+  const off = await call("PATCH", `/api/schedules/${sname}`, { enabled: false });
+  check("PATCH enabled=false -> disabled, next run cleared", off.status === 200 && off.json.enabled === false && off.json.nextRunAt === null, off.json);
+  check("PATCH with non-boolean -> 400", (await call("PATCH", `/api/schedules/${sname}`, { enabled: "no" })).status === 400);
+  check("PATCH unknown schedule -> 404", (await call("PATCH", `/api/schedules/${tag}-nope`, { enabled: true })).status === 404);
+  check("DELETE -> 204", (await call("DELETE", `/api/schedules/${sname}`)).status === 204);
+  check("DELETE again -> 404", (await call("DELETE", `/api/schedules/${sname}`)).status === 404);
+
   console.log("retry dead letter");
   // Max priority so our own claim() below picks this job, not someone
   // else's pending work.

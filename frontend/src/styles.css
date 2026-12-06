@@ -133,16 +133,35 @@ table.jobs { width: 100%; border-collapse: collapse; }
 .empty { padding: 40px 16px; text-align: center; color: var(--muted); }
 
 /* Form */
-.enqueue { padding: 16px; display: flex; flex-direction: column; gap: 12px; position: sticky; top: 16px; }
-.enqueue label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
-.enqueue input, .enqueue textarea {
+.sidebar { display: flex; flex-direction: column; gap: 20px; }
+.enqueue { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.enqueue label, .schedule-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.enqueue input, .enqueue textarea, .schedule-form input, .schedule-form textarea {
   font: inherit; font-size: 14px; color: var(--text); background: var(--surface);
   border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; width: 100%;
 }
-.enqueue textarea.mono { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
-.enqueue input:focus, .enqueue textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent); border-color: var(--accent); }
-.enqueue [aria-invalid="true"] { border-color: var(--danger); }
+.enqueue textarea.mono, .schedule-form .mono { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+.enqueue input:focus, .enqueue textarea:focus, .schedule-form input:focus, .schedule-form textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent); border-color: var(--accent); }
+.enqueue [aria-invalid="true"], .schedule-form [aria-invalid="true"] { border-color: var(--danger); }
 .row-fields { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.row-fields.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+/* Schedules */
+.schedules { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.schedules-head { display: flex; justify-content: space-between; align-items: center; }
+.schedule-form { display: flex; flex-direction: column; gap: 10px; padding: 12px; background: var(--surface-2); border-radius: 8px; }
+.schedule-form .hint { font-size: 12px; margin-top: -4px; }
+.schedule-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.schedule-list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid var(--border); }
+.schedule-list li:first-child { border-top: none; padding-top: 0; }
+.schedule-list li.is-paused .schedule-main { opacity: 0.55; }
+.schedule-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.schedule-name { font-weight: 500; overflow-wrap: anywhere; }
+.schedule-cron { font-size: 12px; }
+.schedule-meta { font-size: 12px; color: var(--muted); }
+.schedule-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.empty.small { padding: 12px 0; font-size: 13px; text-align: left; }
+.btn-danger { color: var(--danger); }
 .hint { color: var(--muted); opacity: 0.8; }
 .field-error { color: var(--danger); font-size: 12px; }
 
@@ -164,3 +183,4 @@ table.jobs { width: 100%; border-collapse: collapse; }
   background: var(--text); color: var(--bg); box-shadow: 0 6px 24px rgb(0 0 0 / 20%);
 }
 .toast-error { background: var(--danger); color: #fff; }
+.overdue { color: var(--s-claimed); }

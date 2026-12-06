@@ -12,6 +12,7 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
   const [maxAttempts, setMaxAttempts] = useState(5);
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [count, setCount] = useState(1);
+  const [delaySec, setDelaySec] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -37,13 +38,15 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
             priority,
             maxAttempts,
             idempotencyKey: idempotencyKey || undefined,
+            delayMs: delaySec > 0 ? Math.round(delaySec * 1000) : undefined,
           })
         )
       );
       const unique = new Set(jobs.map((j) => j.id)).size;
+      const when = delaySec > 0 ? ` (runs in ${delaySec}s)` : "";
       onEnqueued(
         unique === jobs.length
-          ? `Enqueued ${unique} job${unique === 1 ? "" : "s"}`
+          ? `Enqueued ${unique} job${unique === 1 ? "" : "s"}${when}`
           : `Sent ${jobs.length} requests → ${unique} job (idempotency key deduplicated)`
       );
     } catch (err) {
@@ -72,7 +75,7 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
         />
         {payloadError && <span className="field-error">{payloadError}</span>}
       </label>
-      <div className="row-fields">
+      <div className="row-fields two">
         <label>
           Priority
           <input type="number" step={1} value={priority} onChange={(e) => setPriority(Number(e.target.value))} />
@@ -97,6 +100,16 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
             step={1}
             value={count}
             onChange={(e) => setCount(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
+          />
+        </label>
+        <label>
+          Delay (s)
+          <input
+            type="number"
+            min={0}
+            step={1}
+            value={delaySec}
+            onChange={(e) => setDelaySec(Math.max(0, Number(e.target.value) || 0))}
           />
         </label>
       </div>

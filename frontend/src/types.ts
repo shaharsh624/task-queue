@@ -47,4 +47,29 @@ export interface NewJobInput {
   priority?: number;
   maxAttempts?: number;
   idempotencyKey?: string;
+  delayMs?: number;
+}
+
+export interface Schedule {
+  id: string;
+  name: string;
+  cronExpr: string;
+  timezone: string;
+  jobType: string;
+  payload: unknown;
+  priority: number;
+  maxAttempts: number;
+  enabled: boolean;
+  nextRunAt: string | null;
+  lastSlot: string | null;
+  lastJobId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduleInput {
+  cronExpr: string;
+  timezone?: string;
+  jobType: string;
+  payload?: unknown;
 }

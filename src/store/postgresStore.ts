@@ -9,9 +9,15 @@ import {
   NewJob,
   TransitionResult,
 } from "../job/types";
+import { nextFireTime, validateSchedule } from "../schedule/cron";
+import { FiredSlot, NewSchedule, Schedule } from "../schedule/types";
 import { EffectOutcome, EffectTx, LeaseLostError, Store, SweepResult } from "./store";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
+
+// Anything that can run a query: the pool (autocommit) or a checked-out
+// client inside a transaction. Lets one insert path serve both.
+type Queryable = Pick<PoolClient, "query">;
 
 export class PostgresStore implements Store {
   // `implements Store` here is a compile-time check TypeScript runs
@@ -24,30 +30,7 @@ export class PostgresStore implements Store {
   constructor(private pool: Pool) { }
 
   async enqueue(newJob: NewJob): Promise<Job> {
-    // null -> the SQL below substitutes the DB's now(). "Now" must come
-    // from ONE clock: claim() compares run_at against Postgres's now(),
-    // so stamping it with the app server's clock means any skew delays
-    // (or prematurely releases) jobs. Observed: Docker's VM clock ran
-    // ~1.6s behind Windows, making fresh jobs unclaimable for 1.6s.
-    const runAt = newJob.runAt ?? null;
-    const maxAttempts = newJob.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-    const priority = newJob.priority ?? 0;
-    const idempotencyKey = newJob.idempotencyKey ?? null;
-
-    // ON CONFLICT backs idempotent submission: if idempotencyKey
-    // already exists, we don't error — we return the existing row.
-    // DO UPDATE SET id = jobs.id is a no-op update that lets us use
-    // RETURNING either way (a plain DO NOTHING wouldn't return
-    // anything from a statement that matched zero new inserts).
-    const { rows } = await this.pool.query(
-      `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts)
-       VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now()), $6)
-       ON CONFLICT (idempotency_key) DO UPDATE SET id = jobs.id
-       RETURNING *`,
-      [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts]
-    );
-
-    return rowToJob(rows[0]);
+    return (await insertJob(this.pool, newJob)).job;
   }
 
   // The single most important function in the system — this is what
@@ -325,6 +308,160 @@ export class PostgresStore implements Store {
     }
   }
 
+  // ---- Schedules ----
+
+  async upsertSchedule(input: NewSchedule): Promise<Schedule> {
+    const timezone = input.timezone ?? "UTC";
+    const enabled = input.enabled ?? true;
+    // Slots are computed from the DB clock, like every other "now".
+    const dbNow: Date = (await this.pool.query(`SELECT now() AS now`)).rows[0].now;
+    const next = validateSchedule(input.cronExpr, timezone, dbNow); // throws InvalidScheduleError
+
+    const { rows } = await this.pool.query(
+      `INSERT INTO schedules (name, cron_expr, timezone, job_type, payload, priority, max_attempts, enabled, next_run_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $8 THEN $9::timestamptz END)
+       ON CONFLICT (name) DO UPDATE SET
+         cron_expr    = EXCLUDED.cron_expr,
+         timezone     = EXCLUDED.timezone,
+         job_type     = EXCLUDED.job_type,
+         payload      = EXCLUDED.payload,
+         priority     = EXCLUDED.priority,
+         max_attempts = EXCLUDED.max_attempts,
+         enabled      = EXCLUDED.enabled,
+         -- Re-applying an unchanged timing keeps the pending slot, so a
+         -- config push can never skip a run that was about to fire.
+         next_run_at  = CASE
+           WHEN NOT EXCLUDED.enabled THEN NULL
+           WHEN schedules.enabled
+                AND schedules.cron_expr = EXCLUDED.cron_expr
+                AND schedules.timezone = EXCLUDED.timezone THEN schedules.next_run_at
+           ELSE EXCLUDED.next_run_at
+         END,
+         updated_at   = now()
+       RETURNING *`,
+      [
+        input.name,
+        input.cronExpr.trim(),
+        timezone,
+        input.jobType,
+        JSON.stringify(input.payload ?? {}),
+        input.priority ?? 0,
+        input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+        enabled,
+        next,
+      ]
+    );
+    return rowToSchedule(rows[0]);
+  }
+
+  async listSchedules(): Promise<Schedule[]> {
+    const { rows } = await this.pool.query(`SELECT * FROM schedules ORDER BY name`);
+    return rows.map(rowToSchedule);
+  }
+
+  async setScheduleEnabled(name: string, enabled: boolean): Promise<Schedule | null> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Lock the row so a concurrent scheduler tick can't fire it while
+      // we're flipping it, and read the DB clock in the same transaction.
+      const { rows } = await client.query(
+        `SELECT *, now() AS db_now FROM schedules WHERE name = $1 FOR UPDATE`,
+        [name]
+      );
+      if (rows.length === 0) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const row = rows[0];
+      let nextRunAt: Date | null;
+      if (!enabled) nextRunAt = null;
+      else if (row.enabled) nextRunAt = row.next_run_at; // already on: keep its pending slot
+      else nextRunAt = nextFireTime(row.cron_expr, row.timezone, row.db_now); // no backfill
+
+      const updated = await client.query(
+        `UPDATE schedules SET enabled = $2, next_run_at = $3, updated_at = now()
+         WHERE id = $1 RETURNING *`,
+        [row.id, enabled, nextRunAt]
+      );
+      await client.query("COMMIT");
+      return rowToSchedule(updated.rows[0]);
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteSchedule(name: string): Promise<boolean> {
+    const result = await this.pool.query(`DELETE FROM schedules WHERE name = $1`, [name]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async fireDueSchedules(limit: number): Promise<FiredSlot[]> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      // Same claim pattern as jobs: due rows are locked for this
+      // transaction, and SKIP LOCKED makes a second scheduler take the
+      // NEXT due schedules instead of the same ones. now() is fixed for
+      // the whole transaction, so db_now is the instant every decision
+      // below is made against.
+      const { rows } = await client.query(
+        `SELECT *, now() AS db_now FROM schedules
+         WHERE enabled AND next_run_at <= now()
+         ORDER BY next_run_at
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED`,
+        [limit]
+      );
+
+      const fired: FiredSlot[] = [];
+      for (const row of rows) {
+        const slot: Date = row.next_run_at;
+
+        // The job for this slot. run_at = slot (not now), so a late
+        // firing records when it was SUPPOSED to run and sorts ahead of
+        // newer work. The idempotency key makes "one job per slot" hold
+        // even if this slot is ever fired twice.
+        const { job, inserted } = await insertJob(client, {
+          jobType: row.job_type,
+          payload: row.payload,
+          priority: row.priority,
+          maxAttempts: row.max_attempts,
+          runAt: slot,
+          idempotencyKey: `schedule:${row.id}:${slot.toISOString()}`,
+        });
+
+        // Next slot strictly after NOW, not after `slot`. If the
+        // scheduler was down for an hour on a every-minute schedule,
+        // that skips the 59 missed slots instead of enqueuing a burst of
+        // 59 stale jobs: missed runs are coalesced into this one.
+        const nextRunAt = nextFireTime(row.cron_expr, row.timezone, row.db_now);
+
+        await client.query(
+          `UPDATE schedules
+           SET next_run_at = $2, last_slot = $3, last_job_id = $4, updated_at = now()
+           WHERE id = $1`,
+          [row.id, nextRunAt, slot, job.id]
+        );
+        fired.push({ scheduleName: row.name, slot, jobId: job.id, duplicate: !inserted, nextRunAt });
+      }
+
+      // Jobs and schedule advances commit together: a crash mid-tick
+      // leaves every slot either fully fired or not fired at all.
+      await client.query("COMMIT");
+      return fired;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async getById(jobId: string): Promise<Job | null> {
     const { rows } = await this.pool.query(`SELECT * FROM jobs WHERE id = $1`, [jobId]);
     if (rows.length === 0) return null;
@@ -424,6 +561,60 @@ export class PostgresStore implements Store {
 
 // Centralizes the DB row -> Job mapping (snake_case columns -> camelCase
 // fields) so every method above doesn't repeat this translation.
+// The one INSERT path for jobs. enqueue() runs it on the pool; the
+// scheduler runs it inside its transaction. Scheduled jobs are ordinary
+// jobs: same table, same defaults, same idempotency rules.
+async function insertJob(db: Queryable, newJob: NewJob): Promise<{ job: Job; inserted: boolean }> {
+  if (newJob.runAt !== undefined && newJob.delayMs !== undefined) {
+    throw new Error("NewJob: pass runAt or delayMs, not both");
+  }
+  // "Now" must come from ONE clock: claim() compares run_at against
+  // Postgres's now(), so stamping it with the app server's clock means
+  // any skew delays (or prematurely releases) jobs. Observed: Docker's
+  // VM clock ran ~1.6s behind Windows, making fresh jobs unclaimable for
+  // 1.6s. So both "now" and "now + delay" are computed in SQL; only an
+  // explicit runAt (a caller-chosen instant) comes from outside.
+  const runAt = newJob.runAt ?? null;
+  const delayMs = newJob.delayMs ?? 0;
+  const maxAttempts = newJob.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+  const priority = newJob.priority ?? 0;
+  const idempotencyKey = newJob.idempotencyKey ?? null;
+
+  // ON CONFLICT backs idempotent submission: if idempotencyKey already
+  // exists, we don't error; we return the existing row. DO UPDATE SET
+  // id = jobs.id is a no-op update that lets RETURNING work either way
+  // (DO NOTHING returns no row on conflict). `xmax = 0` is true only for
+  // a freshly inserted row (an updated row has a nonzero xmax), which
+  // tells the caller whether this call created the job.
+  const { rows } = await db.query(
+    `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts)
+     VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now() + $7 * interval '1 millisecond'), $6)
+     ON CONFLICT (idempotency_key) DO UPDATE SET id = jobs.id
+     RETURNING *, (xmax = 0) AS inserted`,
+    [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts, delayMs]
+  );
+  return { job: rowToJob(rows[0]), inserted: rows[0].inserted };
+}
+
+function rowToSchedule(row: any): Schedule {
+  return {
+    id: row.id,
+    name: row.name,
+    cronExpr: row.cron_expr,
+    timezone: row.timezone,
+    jobType: row.job_type,
+    payload: row.payload,
+    priority: row.priority,
+    maxAttempts: row.max_attempts,
+    enabled: row.enabled,
+    nextRunAt: row.next_run_at,
+    lastSlot: row.last_slot,
+    lastJobId: row.last_job_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function rowToJob(row: any): Job {
   return {
     id: row.id,

@@ -1,4 +1,5 @@
 import { Job, JobPage, JobStats, ListJobsQuery, NewJob, TransitionResult } from "../job/types";
+import { FiredSlot, NewSchedule, Schedule } from "../schedule/types";
 
 // The persistence contract for the task queue. Nothing in this file
 // imports `pg` or knows about SQL — same idea as the Go version's
@@ -118,4 +119,32 @@ export interface Store {
   // dead_letter -> pending, with a fresh retry budget (attempts = 0)
   // and run_at = now. last_error is kept so the history isn't lost.
   retryDeadLetter(jobId: string): Promise<TransitionResult>;
+
+  // ---- Schedules (Phase 6) ----
+
+  // Creates or replaces the schedule with this name (declarative: PUT
+  // the same definition twice and nothing changes). next_run_at is kept
+  // when cron, timezone and enabled are unchanged, so re-applying a
+  // config never skips a slot; otherwise it is recomputed from now.
+  // Throws InvalidScheduleError for a bad cron expression or timezone.
+  upsertSchedule(input: NewSchedule): Promise<Schedule>;
+
+  listSchedules(): Promise<Schedule[]>;
+
+  // Disabling clears next_run_at. Enabling computes the next slot after
+  // NOW: slots missed while disabled are not backfilled. Returns null if
+  // no schedule has this name.
+  setScheduleEnabled(name: string, enabled: boolean): Promise<Schedule | null>;
+
+  // Jobs it already enqueued are untouched. Returns false if not found.
+  deleteSchedule(name: string): Promise<boolean>;
+
+  // The scheduler's tick. For up to `limit` due schedules, atomically:
+  // enqueue one job for the due slot (idempotency key
+  // schedule:<id>:<slot>, run_at = slot) and advance next_run_at to the
+  // first slot after now. Missed slots are COALESCED into that one job,
+  // not replayed. Safe to call from several schedulers at once (due rows
+  // are locked with SKIP LOCKED, and the idempotency key backs it up).
+  fireDueSchedules(limit: number): Promise<FiredSlot[]>;
 }
+

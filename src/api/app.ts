@@ -1,6 +1,8 @@
 import cors from "cors";
 import express, { NextFunction, Request, RequestHandler, Response } from "express";
 import { JOB_STATUSES, JobStatus, NewJob, TransitionResult } from "../job/types";
+import { InvalidScheduleError } from "../schedule/cron";
+import { NewSchedule } from "../schedule/types";
 import { Store } from "../store/store";
 
 // Thin HTTP layer over Store. The rule for this file: parse and
@@ -13,9 +15,13 @@ import { Store } from "../store/store";
 //   GET  /api/stats
 //   GET  /api/jobs?status=&limit=&offset=
 //   GET  /api/jobs/:id
-//   POST /api/jobs                 { jobType, payload?, priority?, maxAttempts?, idempotencyKey?, runAt? }
+//   POST /api/jobs                 { jobType, payload?, priority?, maxAttempts?, idempotencyKey?, runAt? | delayMs? }
 //   POST /api/jobs/:id/cancel      pending     -> cancelled
 //   POST /api/jobs/:id/retry       dead_letter -> pending
+//   GET    /api/schedules
+//   PUT    /api/schedules/:name    { cronExpr, timezone?, jobType, payload?, priority?, maxAttempts?, enabled? }
+//   PATCH  /api/schedules/:name    { enabled }
+//   DELETE /api/schedules/:name
 
 export interface AppOptions {
   corsOrigin: string | string[];
@@ -84,6 +90,43 @@ export function createApp(store: Store, opts: AppOptions) {
     })
   );
 
+  app.get(
+    "/api/schedules",
+    asyncHandler(async (_req, res) => {
+      res.json(await store.listSchedules());
+    })
+  );
+
+  // PUT, not POST: the name is the identity, and applying the same
+  // definition twice is a no-op (declarative, safe to re-run from config).
+  app.put(
+    "/api/schedules/:name",
+    asyncHandler(async (req, res) => {
+      const schedule = await store.upsertSchedule(parseNewSchedule(parseScheduleName(req.params.name), req.body));
+      res.json(schedule);
+    })
+  );
+
+  app.patch(
+    "/api/schedules/:name",
+    asyncHandler(async (req, res) => {
+      const enabled = (req.body as { enabled?: unknown } | undefined)?.enabled;
+      if (typeof enabled !== "boolean") throw new HttpError(400, "body must be { enabled: boolean }");
+      const schedule = await store.setScheduleEnabled(parseScheduleName(req.params.name), enabled);
+      if (!schedule) throw new HttpError(404, "schedule not found");
+      res.json(schedule);
+    })
+  );
+
+  app.delete(
+    "/api/schedules/:name",
+    asyncHandler(async (req, res) => {
+      const deleted = await store.deleteSchedule(parseScheduleName(req.params.name));
+      if (!deleted) throw new HttpError(404, "schedule not found");
+      res.status(204).end();
+    })
+  );
+
   app.use("/api", (_req, _res, next) => next(new HttpError(404, "no such route")));
   app.use(errorHandler);
 
@@ -118,6 +161,12 @@ class HttpError extends Error {
 function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
   if (err instanceof HttpError) {
     res.status(err.status).json({ error: err.message, ...err.details });
+    return;
+  }
+  // Bad cron expression or timezone: the store validates with the same
+  // parser the scheduler uses, so its message is the authoritative reason.
+  if (err instanceof InvalidScheduleError) {
+    res.status(400).json({ error: err.message });
     return;
   }
   // body-parser's own errors (malformed JSON, body too large) carry a
@@ -211,6 +260,14 @@ function parseNewJob(body: unknown): NewJob {
     }
   }
 
+  let delayMs: number | undefined;
+  if (b.delayMs !== undefined && b.delayMs !== null && b.delayMs !== "") {
+    if (runAt) throw new HttpError(400, "pass runAt or delayMs, not both");
+    // Up to 30 days. Delay is applied on the database clock, so it's the
+    // safer choice for "run in N seconds" than computing runAt yourself.
+    delayMs = parseIntInRange(b.delayMs, "delayMs", 0, 30 * 24 * 3600 * 1000, 0);
+  }
+
   return {
     jobType: b.jobType.trim(),
     // Payload is opaque to the queue; any JSON value is fine. Missing
@@ -220,5 +277,47 @@ function parseNewJob(body: unknown): NewJob {
     maxAttempts: parseIntInRange(b.maxAttempts, "maxAttempts", 1, 100, 5),
     idempotencyKey,
     runAt,
+    delayMs,
+  };
+}
+
+const SCHEDULE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/i;
+
+function parseScheduleName(raw: string): string {
+  if (!SCHEDULE_NAME_RE.test(raw)) {
+    throw new HttpError(400, "schedule name must be 1-100 chars of letters, digits, '.', '_' or '-'");
+  }
+  return raw;
+}
+
+// Shape checks only. Whether the cron expression and timezone are valid
+// is decided by the store (same parser as the scheduler) and surfaces as
+// InvalidScheduleError -> 400.
+function parseNewSchedule(name: string, body: unknown): NewSchedule {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "body must be a JSON object");
+  }
+  const b = body as Record<string, unknown>;
+  if (typeof b.cronExpr !== "string" || b.cronExpr.trim() === "") {
+    throw new HttpError(400, "cronExpr is required (e.g. '*/5 * * * *')");
+  }
+  if (typeof b.jobType !== "string" || b.jobType.trim() === "" || b.jobType.length > 200) {
+    throw new HttpError(400, "jobType is required (non-empty string, max 200 chars)");
+  }
+  if (b.timezone !== undefined && typeof b.timezone !== "string") {
+    throw new HttpError(400, "timezone must be an IANA name string, e.g. 'UTC'");
+  }
+  if (b.enabled !== undefined && typeof b.enabled !== "boolean") {
+    throw new HttpError(400, "enabled must be a boolean");
+  }
+  return {
+    name,
+    cronExpr: b.cronExpr,
+    timezone: (b.timezone as string | undefined) || undefined,
+    jobType: b.jobType.trim(),
+    payload: b.payload === undefined ? {} : b.payload,
+    priority: parseIntInRange(b.priority, "priority", -1_000_000, 1_000_000, 0),
+    maxAttempts: parseIntInRange(b.maxAttempts, "maxAttempts", 1, 100, 5),
+    enabled: b.enabled as boolean | undefined,
   };
 }

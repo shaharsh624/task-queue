@@ -227,3 +227,36 @@ npx ts-node src/test/idempotency.ts
 It kills a worker after the credit commits but before `complete()`, and
 checks the account is credited once; a control handler with a
 per-attempt key must double-credit.
+
+## Phase 6: delayed and cron jobs
+
+```powershell
+Get-Content migrations\0006_schedules.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+npx ts-node src/scheduler.ts   # alongside worker(s) and reaper
+```
+
+Delayed job (delay measured on the database clock):
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:3001/api/jobs -ContentType application/json -Body '{"jobType":"email.send","payload":{},"delayMs":60000}'
+```
+
+Cron schedule (5 fields, or 6 with leading seconds; IANA timezone):
+
+```powershell
+Invoke-RestMethod -Method Put http://localhost:3001/api/schedules/nightly-report -ContentType application/json -Body '{"cronExpr":"0 2 * * *","timezone":"Asia/Kolkata","jobType":"example.job"}'
+```
+
+`PATCH /api/schedules/:name {"enabled":false}` pauses, `DELETE` removes.
+The dashboard has a delay field on the enqueue form and a schedules panel.
+
+Each due slot becomes one ordinary job (`run_at` = the slot, idempotency
+key `schedule:<id>:<slot>`), so it gets retries, leases and the effects
+ledger like any other job. If the scheduler was down, missed slots are
+coalesced into a single job.
+
+Prove it (no other workers, reapers or schedulers running, empty queue; ~25s):
+
+```powershell
+npx ts-node src/test/scheduling.ts
+```

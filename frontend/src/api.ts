@@ -1,4 +1,4 @@
-import type { Job, JobPage, JobStats, JobStatus, NewJobInput } from "./types";
+import type { Job, JobPage, JobStats, JobStatus, NewJobInput, Schedule, ScheduleInput } from "./types";
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://localhost:3001";
 
@@ -44,4 +44,18 @@ export const api = {
   cancel: (id: string) => request<Job>(`/api/jobs/${id}/cancel`, { method: "POST" }),
 
   retry: (id: string) => request<Job>(`/api/jobs/${id}/retry`, { method: "POST" }),
+
+  schedules: (signal?: AbortSignal) => request<Schedule[]>("/api/schedules", { signal }),
+
+  putSchedule: (name: string, input: ScheduleInput) =>
+    request<Schedule>(`/api/schedules/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(input) }),
+
+  setScheduleEnabled: (name: string, enabled: boolean) =>
+    request<Schedule>(`/api/schedules/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  deleteSchedule: (name: string) =>
+    request<null>(`/api/schedules/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };

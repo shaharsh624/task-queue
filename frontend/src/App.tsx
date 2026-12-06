@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "./api";
 import { EnqueueForm } from "./components/EnqueueForm";
 import { JobsTable } from "./components/JobsTable";
+import { SchedulesPanel } from "./components/SchedulesPanel";
 import { StatTiles } from "./components/StatTiles";
 import type { JobStatus } from "./types";
 import { usePolling } from "./usePolling";
@@ -20,11 +21,12 @@ export function App() {
   // the table always come from the same poll tick.
   const { data, error, lastUpdated, refresh } = usePolling(
     async (signal) => {
-      const [stats, page] = await Promise.all([
+      const [stats, page, schedules] = await Promise.all([
         api.stats(signal),
         api.listJobs({ status, limit: PAGE_SIZE, offset }, signal),
+        api.schedules(signal),
       ]);
-      return { stats, page };
+      return { stats, page, schedules };
     },
     { intervalMs: POLL_MS, enabled: live, key: `${status ?? "all"}:${offset}` }
   );
@@ -138,10 +140,18 @@ export function App() {
           )}
         </section>
 
-        <aside>
+        <aside className="sidebar">
           <EnqueueForm
             onEnqueued={(text) => {
               setNotice({ kind: "ok", text });
+              refresh();
+            }}
+          />
+          <SchedulesPanel
+            schedules={data?.schedules ?? null}
+            now={now}
+            onChanged={(msg) => {
+              setNotice(msg);
               refresh();
             }}
           />
