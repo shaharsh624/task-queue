@@ -194,3 +194,36 @@ Prove it (no other workers or reapers running, empty queue; takes ~40s):
 ```powershell
 npx ts-node src/test/retryPolicy.ts
 ```
+
+## Phase 5: idempotency (effects ledger)
+
+```powershell
+Get-Content migrations\0004_job_effects.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+Get-Content migrations\0005_demo_accounts.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+```
+
+Delivery stays at-least-once; effects become exactly-once. A handler
+wraps each side effect in `ctx.once`:
+
+```ts
+await ctx.once("credit", async (tx) => {
+  await tx.query(`UPDATE accounts SET balance = balance + $1 WHERE id = $2`, [amount, account]);
+  return { credited: amount };
+});
+```
+
+The ledger row `(job_id, "credit")` and the effect commit in one
+transaction, so a re-delivered job (worker crash, lost lease, DLQ
+replay) skips it and gets the stored result back. The name must be
+stable across deliveries. For external APIs, send `ctx.effectKey("charge")`
+as the downstream idempotency key.
+
+Prove it (no other workers or reapers running, empty queue):
+
+```powershell
+npx ts-node src/test/idempotency.ts
+```
+
+It kills a worker after the credit commits but before `complete()`, and
+checks the account is credited once; a control handler with a
+per-attempt key must double-credit.

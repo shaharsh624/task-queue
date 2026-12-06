@@ -9,7 +9,7 @@ import {
   NewJob,
   TransitionResult,
 } from "../job/types";
-import { LeaseLostError, Store, SweepResult } from "./store";
+import { EffectOutcome, EffectTx, LeaseLostError, Store, SweepResult } from "./store";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 
@@ -260,6 +260,69 @@ export class PostgresStore implements Store {
        FROM swept`
     );
     return { requeued: rows[0].requeued, deadLettered: rows[0].dead_lettered };
+  }
+
+  async runEffectOnce<T>(
+    jobId: string,
+    effectName: string,
+    apply: (tx: EffectTx) => Promise<T>
+  ): Promise<EffectOutcome<T>> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      // Claim the effect FIRST, before doing it. This insert is the
+      // whole concurrency story:
+      //   - no row yet: we insert it and hold its lock until COMMIT;
+      //   - a concurrent run's uncommitted row: Postgres makes this
+      //     insert WAIT for that transaction. If it commits, we hit the
+      //     conflict below and replay; if it rolls back, our insert
+      //     proceeds and we apply the effect ourselves;
+      //   - a committed row: conflict, replay.
+      // Checking first ("SELECT, then apply if missing") would let two
+      // runs both see "missing" and both apply.
+      const claimed = await client.query(
+        `INSERT INTO job_effects (job_id, effect_name) VALUES ($1, $2)
+         ON CONFLICT (job_id, effect_name) DO NOTHING
+         RETURNING job_id`,
+        [jobId, effectName]
+      );
+
+      if (claimed.rowCount === 0) {
+        const { rows } = await client.query(
+          `SELECT result FROM job_effects WHERE job_id = $1 AND effect_name = $2`,
+          [jobId, effectName]
+        );
+        await client.query("COMMIT");
+        return { result: rows[0].result as T, replayed: true };
+      }
+
+      const tx: EffectTx = {
+        query: async (sql, params) => {
+          const r = await client.query(sql, params as unknown[] | undefined);
+          return { rows: r.rows, rowCount: r.rowCount ?? 0 };
+        },
+      };
+      const result = await apply(tx);
+
+      // Store the result so replays return the same value the first run
+      // saw. Round-trip it through JSON here too, so the caller gets the
+      // same shape whether this is the first run or a replay.
+      const json = JSON.stringify(result ?? null);
+      await client.query(
+        `UPDATE job_effects SET result = $3 WHERE job_id = $1 AND effect_name = $2`,
+        [jobId, effectName, json]
+      );
+      await client.query("COMMIT");
+      return { result: JSON.parse(json) as T, replayed: false };
+    } catch (err) {
+      // apply() threw (or the DB did): the effect's writes AND the ledger
+      // row roll back together, so a later delivery will apply it.
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async getById(jobId: string): Promise<Job | null> {

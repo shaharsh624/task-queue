@@ -102,3 +102,30 @@ export async function requireEmptyQueue(pool: Pool): Promise<void> {
     process.exit(1);
   }
 }
+
+// Keeps one worker alive at all times, restarting it whenever it dies
+// (like a k8s Deployment would). `deaths` counts how many times it had
+// to restart one, which is how tests count crashes.
+export function superviseWorker(label: string, env: Record<string, string>, preload: string[] = []) {
+  let deaths = 0;
+  let running = true;
+  let current: ChildProcess;
+  const start = () => {
+    current = startProcess(`${label} gen ${deaths + 1}`, "src/worker.ts", env, preload);
+    current.once("exit", () => {
+      if (!running) return;
+      deaths++;
+      start();
+    });
+  };
+  start();
+  return {
+    get deaths() {
+      return deaths;
+    },
+    async stop() {
+      running = false;
+      await kill(current);
+    },
+  };
+}

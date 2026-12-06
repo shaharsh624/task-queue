@@ -1,8 +1,16 @@
-import { ChildProcess } from "child_process";
 import { Pool } from "pg";
 import { Job } from "../job/types";
 import { PostgresStore } from "../store/postgresStore";
-import { createChecker, DB_URL, kill, killAll, requireEmptyQueue, startProcess, waitFor } from "./harness";
+import {
+  createChecker,
+  DB_URL,
+  kill,
+  killAll,
+  requireEmptyQueue,
+  startProcess,
+  superviseWorker,
+  waitFor,
+} from "./harness";
 
 // Phase 4 proof: the retry / backoff / dead-letter policy, end to end
 // through real worker processes.
@@ -158,24 +166,7 @@ async function main() {
   console.log("part 2: poison job that crashes every worker");
   const LEASE = 1500;
   const MAX = 3;
-  let deaths = 0;
-  let supervising = true;
-  let current: ChildProcess | null = null;
-
-  // Keeps one worker alive at all times, restarting it whenever it dies.
-  const startSupervised = () => {
-    const n = deaths + 1;
-    current = startProcess(`worker gen ${n}`, "src/worker.ts", {
-      LEASE_DURATION_MS: String(LEASE),
-      POLL_INTERVAL_MS: "100",
-    }, TEST_HANDLERS);
-    current.once("exit", () => {
-      if (!supervising) return;
-      deaths++;
-      startSupervised();
-    });
-  };
-  startSupervised();
+  const supervisor = superviseWorker("worker", { LEASE_DURATION_MS: String(LEASE), POLL_INTERVAL_MS: "100" }, TEST_HANDLERS);
 
   const poison = await store.enqueue({ jobType: "test.crash", payload: { tag }, maxAttempts: MAX });
   const poisonJ = await waitFor(store, poison.id, (j) => j.status === "dead_letter", 60_000);
@@ -195,19 +186,18 @@ async function main() {
     poisonJ?.claimedBy?.startsWith("worker-") === true && poisonJ.leaseExpiresAt === null,
     { claimedBy: poisonJ?.claimedBy, leaseExpiresAt: poisonJ?.leaseExpiresAt }
   );
-  check(`exactly ${MAX} worker deaths, one per attempt`, deaths === MAX, { deaths });
+  check(`exactly ${MAX} worker deaths, one per attempt`, supervisor.deaths === MAX, { deaths: supervisor.deaths });
 
   // Give a live worker time to (wrongly) pick it up again.
   await sleep(LEASE * 2);
   const after = await store.getById(poison.id);
   check(
     "poison job is not claimed again afterwards",
-    after?.status === "dead_letter" && after.attempts === MAX && deaths === MAX,
-    { status: after?.status, attempts: after?.attempts, deaths }
+    after?.status === "dead_letter" && after.attempts === MAX && supervisor.deaths === MAX,
+    { status: after?.status, attempts: after?.attempts, deaths: supervisor.deaths }
   );
 
-  supervising = false;
-  if (current) await kill(current);
+  await supervisor.stop();
   await kill(reaper);
   await pool.end();
 

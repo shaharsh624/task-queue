@@ -41,3 +41,33 @@ registry.register("test.crash", async () => {
   process.kill(process.pid, "SIGKILL");
   await new Promise(() => {}); // never resumes
 });
+
+// ---- Phase 5: effects ledger ----
+
+interface CreditPayload {
+  account: string;
+  amount: number;
+  crashOnAttempt?: number; // SIGKILL self AFTER the effect commits, BEFORE complete()
+}
+
+const credit = (effectName: (attempt: number) => string) =>
+  async (payload: unknown, ctx: import("../handlers").HandlerContext) => {
+    const { account, amount, crashOnAttempt } = payload as CreditPayload;
+    const { replayed } = await ctx.once(effectName(ctx.attempt), async (tx) => {
+      // The non-idempotent effect: applied twice, this double-pays.
+      await tx.query(`UPDATE demo_accounts SET balance = balance + $1 WHERE id = $2`, [amount, account]);
+      return { credited: amount };
+    });
+    console.log(`credit ${amount} -> ${account}: ${replayed ? "already applied, skipped" : "applied"} (attempt ${ctx.attempt})`);
+    // The worst moment to die: the effect is committed, but complete()
+    // never runs, so the job WILL be delivered again.
+    if (ctx.attempt === crashOnAttempt) process.kill(process.pid, "SIGKILL");
+  };
+
+// Correct: the effect name is stable across deliveries.
+registry.register("test.credit", credit(() => "credit"));
+
+// Control: a fresh name per delivery (as if keyed on attempt, a timestamp
+// or a random id). The ledger can't recognise the duplicate, so this
+// double-credits. Proves the test can fail, and that the KEY is the contract.
+registry.register("test.credit-naive", credit((attempt) => `credit-attempt-${attempt}`));

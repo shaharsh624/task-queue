@@ -106,7 +106,7 @@ async function runClaimedJob(store: Store, pool: Pool, workerId: string, job: Jo
 
   let handlerError: unknown = null;
   try {
-    await dispatch(job, heartbeat.signal);
+    await dispatch(store, job, heartbeat.signal);
   } catch (err) {
     handlerError = err;
   } finally {
@@ -188,7 +188,7 @@ function startHeartbeat(store: Store, jobId: string, workerId: string) {
 // Looks up and runs the handler for this job's type. A missing handler
 // is terminal: retrying can't make one appear, and burning the retry
 // budget on backoff would only delay the dead-letter by minutes.
-async function dispatch(job: Job, signal: AbortSignal): Promise<void> {
+async function dispatch(store: Store, job: Job, signal: AbortSignal): Promise<void> {
   const handler = registry.get(job.jobType);
   if (!handler) {
     throw new TerminalError(`no handler registered for job type '${job.jobType}'`);
@@ -199,6 +199,8 @@ async function dispatch(job: Job, signal: AbortSignal): Promise<void> {
     attempt: job.attempts,
     maxAttempts: job.maxAttempts,
     signal,
+    once: (effectName, apply) => store.runEffectOnce(job.id, effectName, apply),
+    effectKey: (effectName) => `${job.id}:${effectName}`,
   });
 }
 

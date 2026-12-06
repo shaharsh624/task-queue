@@ -27,6 +27,19 @@ export interface SweepResult {
   deadLettered: number;
 }
 
+// The slice of a database transaction an effect gets to use. Shaped
+// like a SQL client on purpose (local effects ARE SQL), but declared
+// here so handler code depends on this contract, never on `pg`.
+// Don't BEGIN/COMMIT inside it: runEffectOnce owns the transaction.
+export interface EffectTx {
+  query<R = any>(sql: string, params?: unknown[]): Promise<{ rows: R[]; rowCount: number }>;
+}
+
+export interface EffectOutcome<T> {
+  result: T; // JSON round-tripped, identical on first run and replays
+  replayed: boolean; // true = an earlier run already applied it; apply() was NOT called
+}
+
 export interface Store {
   // Durably persists a new job. If idempotencyKey matches an existing
   // job, returns that existing job instead of creating a duplicate.
@@ -64,6 +77,27 @@ export interface Store {
 
   // Fetches a single job for status queries.
   getById(jobId: string): Promise<Job | null>;
+
+  // ---- Effects ledger (Phase 5) ----
+
+  // Runs `apply` at most once per (jobId, effectName), ever, across all
+  // deliveries of the job, including concurrent ones and dead-letter
+  // replays. `apply` runs inside a transaction together with the ledger
+  // write, so a local (same-database) effect and its "done" marker
+  // commit or roll back together: exactly-once for that effect.
+  //
+  // If `apply` throws, nothing is recorded and a later run will apply it.
+  // If the effect has already been applied, `apply` is skipped and the
+  // stored result is returned with replayed = true.
+  //
+  // Deliberately NOT fenced on lease ownership: the effect is keyed by
+  // job, not by worker, so it doesn't matter which delivery applies it,
+  // only that exactly one does.
+  runEffectOnce<T>(
+    jobId: string,
+    effectName: string,
+    apply: (tx: EffectTx) => Promise<T>
+  ): Promise<EffectOutcome<T>>;
 
   // ---- Operator / dashboard surface (Phase 2.5) ----
 
