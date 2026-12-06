@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import { PostgresStore } from "./store/postgresStore";
+import { LeaseLostError, Store } from "./store/store";
 import { logProcessed } from "./test/processedLog";
 
 const DB_URL =
@@ -11,20 +12,38 @@ const DB_URL =
 // something the real system needs.
 const STRESS_TEST_LOG = process.env.STRESS_TEST_LOG === "1";
 
-const LEASE_DURATION_MS = 30_000;
-const POLL_INTERVAL_MS = process.env.POLL_INTERVAL_MS
-  ? parseInt(process.env.POLL_INTERVAL_MS, 10)
-  : 1_000;
-const PROCESS_TIME_MS = process.env.PROCESS_TIME_MS
-  ? parseInt(process.env.PROCESS_TIME_MS, 10)
-  : 500;
+// How long a claim is valid without a heartbeat. This is the upper
+// bound on how long a crashed worker's job sits stuck before the reaper
+// can hand it to someone else. Shorter = faster recovery, but more DB
+// writes (heartbeats) and less tolerance for GC pauses / DB blips.
+const LEASE_DURATION_MS = envInt("LEASE_DURATION_MS", 30_000, 1_000);
+
+// Renew at 1/3 of the lease: two heartbeats can fail (transient DB
+// error, event-loop stall) before the lease actually lapses.
+const HEARTBEAT_INTERVAL_MS = envInt(
+  "HEARTBEAT_INTERVAL_MS",
+  Math.floor(LEASE_DURATION_MS / 3),
+  100
+);
+const POLL_INTERVAL_MS = envInt("POLL_INTERVAL_MS", 1_000, 10);
+const PROCESS_TIME_MS = envInt("PROCESS_TIME_MS", 500, 0);
+
+if (HEARTBEAT_INTERVAL_MS >= LEASE_DURATION_MS) {
+  console.error(
+    `HEARTBEAT_INTERVAL_MS (${HEARTBEAT_INTERVAL_MS}) must be < LEASE_DURATION_MS (${LEASE_DURATION_MS}), ` +
+      `or every lease expires between heartbeats`
+  );
+  process.exit(1);
+}
 
 async function main() {
   const pool = new Pool({ connectionString: DB_URL });
   const store = new PostgresStore(pool);
 
   const workerId = `worker-${process.pid}`;
-  console.log(`starting worker ${workerId}`);
+  console.log(
+    `starting worker ${workerId} (lease=${LEASE_DURATION_MS}ms, heartbeat=${HEARTBEAT_INTERVAL_MS}ms)`
+  );
 
   // The core worker loop. This is the one place where Node's
   // single-threaded nature is worth naming explicitly: this loop runs
@@ -36,52 +55,168 @@ async function main() {
   // intentional and matches how Node job-queue systems are actually
   // deployed in production.
   //
+  // One-job-at-a-time also matters for lease safety: ownership checks
+  // are by worker id, so if this process could hold two claims at once
+  // it could re-claim a job its own stale run still holds, and that
+  // stale run's complete() would pass the ownership check.
+  //
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    let job;
     try {
-      const job = await store.claim(workerId, LEASE_DURATION_MS);
-
-      if (job === null) {
-        // Nothing to do right now — normal "queue empty" case.
-        await sleep(POLL_INTERVAL_MS);
-        continue;
-      }
-
-      console.log(
-        `claimed job ${job.id} (type=${job.jobType}, attempt=${job.attempts}/${job.maxAttempts})`
-      );
-
-      try {
-        await processJob(job.jobType, job.payload);
-        await store.complete(job.id, workerId, { ok: true });
-        if (STRESS_TEST_LOG) {
-          await logProcessed(pool, job.id, workerId);
-        }
-        console.log(`completed job ${job.id}`);
-      } catch (jobErr) {
-        const message = jobErr instanceof Error ? jobErr.message : String(jobErr);
-        console.log(`job ${job.id} failed: ${message}`);
-        await store.fail(job.id, workerId, message, /* retryable */ true);
-      }
-    } catch (loopErr) {
+      job = await store.claim(workerId, LEASE_DURATION_MS);
+    } catch (claimErr) {
       // Errors from claim() itself (e.g. DB connection blip) — log and
       // keep the loop alive rather than crashing the whole worker.
-      console.error("claim error:", loopErr);
+      console.error("claim error:", claimErr);
       await sleep(POLL_INTERVAL_MS);
+      continue;
+    }
+
+    if (job === null) {
+      // Nothing to do right now — normal "queue empty" case.
+      await sleep(POLL_INTERVAL_MS);
+      continue;
+    }
+
+    console.log(
+      `claimed job ${job.id} (type=${job.jobType}, attempt=${job.attempts}/${job.maxAttempts})`
+    );
+
+    try {
+      await runClaimedJob(store, pool, workerId, job.id, job.jobType, job.payload);
+    } catch (err) {
+      // Reaching here means a store call (complete/fail) hit a DB error.
+      // The job is still claimed by us; if we can't report, the lease
+      // expires and the reaper requeues it. At-least-once holds.
+      console.error(`job ${job.id}: could not record outcome, leaving it to lease expiry:`, err);
     }
   }
 }
 
-// Stand-in for real job handler dispatch. Throwing here simulates a
-// failed job — useful for manually testing the retry/dead-letter path
-// before a real handler registry exists.
-async function processJob(jobType: string, payload: unknown): Promise<void> {
-  console.log(`processing ${jobType} with payload ${JSON.stringify(payload)}`);
-  await sleep(PROCESS_TIME_MS); // simulate work
+// Runs one claimed job with a heartbeat alongside, then records the
+// outcome. The ownership rule throughout: once we learn the lease is
+// gone, we write NOTHING about this job. Someone else may own it now.
+async function runClaimedJob(
+  store: Store,
+  pool: Pool,
+  workerId: string,
+  jobId: string,
+  jobType: string,
+  payload: unknown
+): Promise<void> {
+  const heartbeat = startHeartbeat(store, jobId, workerId);
+
+  let handlerError: unknown = null;
+  try {
+    await processJob(jobType, payload, heartbeat.signal);
+  } catch (err) {
+    handlerError = err;
+  } finally {
+    // Stop renewing before writing the outcome, and wait for any
+    // in-flight heartbeat so it can't race the complete()/fail() write.
+    await heartbeat.stop();
+  }
+
+  if (heartbeat.signal.aborted) {
+    console.log(`job ${jobId}: lease lost mid-run, abandoning (another worker owns it now)`);
+    return;
+  }
+
+  try {
+    if (handlerError === null) {
+      await store.complete(jobId, workerId, { ok: true });
+      if (STRESS_TEST_LOG) await logProcessed(pool, jobId, workerId);
+      console.log(`completed job ${jobId}`);
+    } else {
+      const message = handlerError instanceof Error ? handlerError.message : String(handlerError);
+      console.log(`job ${jobId} failed: ${message}`);
+      await store.fail(jobId, workerId, message, /* retryable */ true);
+    }
+  } catch (err) {
+    // The lease can still lapse between the last heartbeat and this
+    // write (e.g. a long GC pause). The store refuses the write;
+    // that's invariant 3 doing its job, not an error in this worker.
+    if (err instanceof LeaseLostError) {
+      console.log(`job ${jobId}: lease lost before outcome was recorded, discarding result`);
+      return;
+    }
+    throw err;
+  }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// Renews the lease every HEARTBEAT_INTERVAL_MS. Aborts `signal` the
+// moment the store says we no longer own the job, so the handler can
+// stop early.
+//
+// Transient heartbeat errors (DB blip) are logged and retried on the
+// next tick rather than treated as lease loss: the lease is still valid
+// until it actually expires, and the interval leaves room for misses.
+function startHeartbeat(store: Store, jobId: string, workerId: string) {
+  const ctrl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> = Promise.resolve();
+  let stopped = false;
+
+  const tick = () => {
+    inFlight = store
+      .heartbeat(jobId, workerId, LEASE_DURATION_MS)
+      .catch((err) => {
+        if (err instanceof LeaseLostError) {
+          ctrl.abort(err);
+        } else {
+          console.error(`job ${jobId}: heartbeat error (will retry):`, err);
+        }
+      })
+      .finally(() => {
+        if (!stopped && !ctrl.signal.aborted) timer = setTimeout(tick, HEARTBEAT_INTERVAL_MS);
+      });
+  };
+  timer = setTimeout(tick, HEARTBEAT_INTERVAL_MS);
+
+  return {
+    signal: ctrl.signal,
+    stop: async () => {
+      stopped = true;
+      clearTimeout(timer);
+      await inFlight;
+    },
+  };
+}
+
+// Stand-in for real job handler dispatch. Throwing here simulates a
+// failed job — useful for manually testing the retry/dead-letter path
+// before a real handler registry exists. Honors `signal` so a job whose
+// lease was lost stops doing work instead of running to completion.
+async function processJob(jobType: string, payload: unknown, signal: AbortSignal): Promise<void> {
+  console.log(`processing ${jobType} with payload ${JSON.stringify(payload)}`);
+  await sleep(PROCESS_TIME_MS, signal); // simulate work
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        reject(signal.reason);
+      },
+      { once: true }
+    );
+  });
+}
+
+function envInt(name: string, fallback: number, min: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min) {
+    console.error(`${name} must be an integer >= ${min}, got "${raw}"`);
+    process.exit(1);
+  }
+  return n;
 }
 
 main().catch((err) => {

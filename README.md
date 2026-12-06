@@ -158,3 +158,21 @@ service, or move the container:
 $env:POSTGRES_PORT = 5433; docker compose up -d
 $env:DATABASE_URL = "postgres://taskqueue:taskqueue@localhost:5433/taskqueue"
 ```
+
+## Phase 3: reaper, leases, heartbeats
+
+```powershell
+npx ts-node src/reaper.ts                                   # alongside your workers
+$env:LEASE_DURATION_MS = 10000; npx ts-node src/worker.ts   # lease is configurable
+```
+
+Prove it (no other workers/reapers running, empty queue):
+
+```powershell
+npx ts-node src/test/faultTolerance.ts
+```
+
+Scenario A kills a worker with SIGKILL mid-job, checks the job stays
+stuck with no reaper (control), then starts the reaper and checks a
+fresh worker finishes it with `attempts = 2`. Scenario B runs a job for
+3.5x its lease and checks heartbeats keep it at `attempts = 1`.

@@ -9,7 +9,7 @@ import {
   NewJob,
   TransitionResult,
 } from "../job/types";
-import { Store } from "./store";
+import { LeaseLostError, Store } from "./store";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 
@@ -140,9 +140,7 @@ export class PostgresStore implements Store {
     // out from under this worker. The worker MUST treat this as "I no
     // longer own this job" and stop processing.
     if (result.rowCount === 0) {
-      throw new Error(
-        `heartbeat failed: job ${jobId} not owned by worker ${workerId} (lease may have expired)`
-      );
+      throw new LeaseLostError(jobId, workerId, "heartbeat");
     }
   }
 
@@ -155,7 +153,7 @@ export class PostgresStore implements Store {
     );
 
     if (result.rowCount === 0) {
-      throw new Error(`complete failed: job ${jobId} not owned by worker ${workerId}`);
+      throw new LeaseLostError(jobId, workerId, "complete");
     }
   }
 
@@ -181,7 +179,7 @@ export class PostgresStore implements Store {
       );
 
       if (selectResult.rows.length === 0) {
-        throw new Error(`fail failed: job ${jobId} not owned by worker ${workerId}`);
+        throw new LeaseLostError(jobId, workerId, "fail");
       }
 
       const { attempts, max_attempts: maxAttempts } = selectResult.rows[0];

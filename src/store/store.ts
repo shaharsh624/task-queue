@@ -6,6 +6,22 @@ import { Job, JobPage, JobStats, ListJobsQuery, NewJob, TransitionResult } from 
 // something else without touching the worker loop or CLI, since both
 // of those only ever talk to this interface, never to PostgresStore
 // directly.
+// Thrown by heartbeat/complete/fail when the caller no longer owns the
+// job (lease expired and it was requeued or re-claimed). Part of the
+// contract, not a Postgres detail: the worker must tell "I lost the
+// lease, stop" apart from "the DB hiccuped, try again", and those two
+// call for opposite reactions.
+export class LeaseLostError extends Error {
+  constructor(
+    public readonly jobId: string,
+    public readonly workerId: string,
+    operation: string
+  ) {
+    super(`${operation}: job ${jobId} not owned by worker ${workerId} (lease expired or job re-claimed)`);
+    this.name = "LeaseLostError";
+  }
+}
+
 export interface Store {
   // Durably persists a new job. If idempotencyKey matches an existing
   // job, returns that existing job instead of creating a duplicate.
