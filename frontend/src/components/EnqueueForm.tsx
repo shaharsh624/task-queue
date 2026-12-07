@@ -1,21 +1,45 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "../api";
+import type { JobType } from "../types";
 
 // Enqueue one job or a batch. The batch count exists for demos: drop
 // 50 jobs in, then watch workers drain them. With an idempotency key
 // set, a batch collapses to a single job, which is the idempotency
 // contract visible in the UI.
-export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void }) {
+//
+// Phase 9: the type comes from the job types list (the API refuses
+// unknown types), and priority / max attempts left blank use the
+// type's defaults.
+export function EnqueueForm({
+  onEnqueued,
+  types,
+  preset,
+}: {
+  onEnqueued: (msg: string) => void;
+  types: JobType[] | null;
+  preset: { jobType: string; nonce: number } | null;
+}) {
   const [jobType, setJobType] = useState("email.send");
   const [payload, setPayload] = useState('{\n  "to": "user@example.com"\n}');
-  const [priority, setPriority] = useState(0);
-  const [maxAttempts, setMaxAttempts] = useState(5);
+  const [priority, setPriority] = useState("");
+  const [maxAttempts, setMaxAttempts] = useState("");
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [partitionKey, setPartitionKey] = useState("");
   const [count, setCount] = useState(1);
   const [delaySec, setDelaySec] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+
+  // "Use" in the job types panel picks a type here.
+  useEffect(() => {
+    if (!preset) return;
+    setJobType(preset.jobType);
+    setError(null);
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [preset]);
+
+  const selected = types?.find((t) => t.name === jobType) ?? null;
 
   let payloadError: string | null = null;
   let parsedPayload: unknown;
@@ -36,8 +60,8 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
           api.enqueue({
             jobType,
             payload: parsedPayload,
-            priority,
-            maxAttempts,
+            priority: priority === "" ? undefined : Number(priority),
+            maxAttempts: maxAttempts === "" ? undefined : Number(maxAttempts),
             idempotencyKey: idempotencyKey || undefined,
             partitionKey: partitionKey || undefined,
             delayMs: delaySec > 0 ? Math.round(delaySec * 1000) : undefined,
@@ -60,11 +84,27 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
   }
 
   return (
-    <form className="card enqueue" onSubmit={submit}>
+    <form className="card enqueue" onSubmit={submit} ref={formRef}>
       <h2>Enqueue</h2>
       <label>
         Job type
-        <input value={jobType} onChange={(e) => setJobType(e.target.value)} required maxLength={200} />
+        <input
+          value={jobType}
+          onChange={(e) => setJobType(e.target.value)}
+          required
+          maxLength={200}
+          list="job-type-options"
+        />
+        {types && !selected && jobType.trim() !== "" && (
+          <span className="field-error">Not a known job type: create it under Job types first.</span>
+        )}
+        {selected && (
+          <span className="hint">
+            <span className="kind" data-kind={selected.kind}>{selected.kind}</span>{" "}
+            {selected.paused ? "paused: jobs will wait until it's resumed. " : ""}
+            {selected.description}
+          </span>
+        )}
       </label>
       <label>
         Payload (JSON)
@@ -81,7 +121,13 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
       <div className="row-fields two">
         <label>
           Priority
-          <input type="number" step={1} value={priority} onChange={(e) => setPriority(Number(e.target.value))} />
+          <input
+            type="number"
+            step={1}
+            value={priority}
+            placeholder={selected ? `default ${selected.defaultPriority}` : "default"}
+            onChange={(e) => setPriority(e.target.value)}
+          />
         </label>
         <label>
           Max attempts
@@ -91,7 +137,8 @@ export function EnqueueForm({ onEnqueued }: { onEnqueued: (msg: string) => void 
             max={100}
             step={1}
             value={maxAttempts}
-            onChange={(e) => setMaxAttempts(Number(e.target.value))}
+            placeholder={selected ? `default ${selected.defaultMaxAttempts}` : "default"}
+            onChange={(e) => setMaxAttempts(e.target.value)}
           />
         </label>
         <label>

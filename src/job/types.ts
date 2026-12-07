@@ -47,6 +47,11 @@ export interface Job {
   partitionKey: string | null;
   partitionSeq: number | null;
 
+  // Phase 9: what the successful run produced (null until it succeeds),
+  // and the job that created this one (fanout children), if any.
+  result: unknown;
+  parentJobId: string | null;
+
   createdAt: Date;
   updatedAt: Date;
 }
@@ -69,6 +74,41 @@ export interface NewJob {
   // Serialize with every other job that has the same key: at most one of
   // them runs at a time, in enqueue order. Omit for no ordering.
   partitionKey?: string | null;
+  // Set by the fanout executor on the children it creates. Not accepted
+  // from the HTTP API: lineage is recorded by the system, not claimed.
+  parentJobId?: string | null;
+}
+
+// ---- Phase 9: job types as data ----
+
+export const JOB_TYPE_KINDS = ["code", "http", "email", "script", "sql", "fanout"] as const;
+export type JobTypeKind = (typeof JOB_TYPE_KINDS)[number];
+
+// A row of job_types. `config` is kind-specific and validated by
+// src/executors/validate.ts (shape) before it's stored, and again by the
+// executor when a job runs (the row may have been written by hand).
+export interface JobTypeDef {
+  name: string;
+  kind: JobTypeKind;
+  config: Record<string, unknown>;
+  description: string;
+  defaultPriority: number;
+  defaultMaxAttempts: number;
+  timeoutMs: number;
+  paused: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface NewJobTypeDef {
+  name: string;
+  kind: JobTypeKind;
+  config?: Record<string, unknown>;
+  description?: string;
+  defaultPriority?: number;
+  defaultMaxAttempts?: number;
+  timeoutMs?: number;
+  paused?: boolean;
 }
 
 // `satisfies` above only proves every listed value is a real status;

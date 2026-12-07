@@ -7,8 +7,10 @@ import {
   JobPage,
   JobStats,
   JobStatus,
+  JobTypeDef,
   ListJobsQuery,
   NewJob,
+  NewJobTypeDef,
   QueueMetrics,
   ReplayFilter,
   TransitionResult,
@@ -111,9 +113,14 @@ export class PostgresStore implements Store {
       // an idle queue it does: ~1ms per probe under a burst. See
       // migration 0009. Including 'claimed' changes nothing semantically,
       // since the first probe already blocks a key with a claimed job.
+      //
+      // Phase 9: jobs of a paused type are skipped (they stay pending).
+      // A paused keyed job still blocks its key through the probes above:
+      // pausing never lets a newer job of the key overtake it.
       const selectResult = await client.query(
         `SELECT j.id FROM jobs j
          WHERE j.status = 'pending' AND j.run_at <= now()
+           AND NOT EXISTS (SELECT 1 FROM job_types t WHERE t.name = j.job_type AND t.paused)
            AND (j.partition_key IS NULL OR (
                  NOT EXISTS (SELECT 1 FROM jobs c
                              WHERE c.partition_key = j.partition_key AND c.status = 'claimed')
@@ -186,12 +193,15 @@ export class PostgresStore implements Store {
     }
   }
 
-  async complete(jobId: string, workerId: string, _result?: unknown): Promise<void> {
+  async complete(jobId: string, workerId: string, runResult?: unknown): Promise<void> {
+    // The result is written by the same ownership-checked statement as
+    // the status, so a worker that lost its lease can't attach a result
+    // to a job someone else is now running.
     const result = await this.pool.query(
       `UPDATE jobs
-       SET status = 'succeeded', updated_at = now()
+       SET status = 'succeeded', result = $3::jsonb, updated_at = now()
        WHERE id = $1 AND claimed_by = $2 AND status = 'claimed'`,
-      [jobId, workerId]
+      [jobId, workerId, runResult === undefined ? null : JSON.stringify(runResult)]
     );
 
     if (result.rowCount === 0) {
@@ -360,6 +370,9 @@ export class PostgresStore implements Store {
           const r = await client.query(sql, params as unknown[] | undefined);
           return { rows: r.rows, rowCount: r.rowCount ?? 0 };
         },
+        // Already inside a transaction, so a keyed insert's advisory lock
+        // lives until this effect commits, as insertJob requires.
+        enqueue: async (newJob) => (await insertJob(client, newJob)).job,
       };
       const result = await apply(tx);
 
@@ -683,6 +696,78 @@ export class PostgresStore implements Store {
     return rows.map(rowToJob);
   }
 
+  // ---- Job types (Phase 9) ----
+
+  async listJobTypes(): Promise<JobTypeDef[]> {
+    const { rows } = await this.pool.query(`SELECT * FROM job_types ORDER BY name`);
+    return rows.map(rowToJobType);
+  }
+
+  async getJobType(name: string): Promise<JobTypeDef | null> {
+    const { rows } = await this.pool.query(`SELECT * FROM job_types WHERE name = $1`, [name]);
+    return rows.length === 0 ? null : rowToJobType(rows[0]);
+  }
+
+  async upsertJobType(input: NewJobTypeDef): Promise<JobTypeDef> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO job_types (name, kind, config, description, default_priority, default_max_attempts, timeout_ms, paused)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (name) DO UPDATE SET
+         kind = EXCLUDED.kind,
+         config = EXCLUDED.config,
+         description = EXCLUDED.description,
+         default_priority = EXCLUDED.default_priority,
+         default_max_attempts = EXCLUDED.default_max_attempts,
+         timeout_ms = EXCLUDED.timeout_ms,
+         paused = EXCLUDED.paused,
+         updated_at = now()
+       RETURNING *`,
+      [
+        input.name,
+        input.kind,
+        JSON.stringify(input.config ?? {}),
+        input.description ?? "",
+        input.defaultPriority ?? 0,
+        input.defaultMaxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+        input.timeoutMs ?? 30_000,
+        input.paused ?? false,
+      ]
+    );
+    return rowToJobType(rows[0]);
+  }
+
+  async setJobTypePaused(name: string, paused: boolean): Promise<JobTypeDef | null> {
+    const { rows } = await this.pool.query(
+      `UPDATE job_types SET paused = $2, updated_at = now() WHERE name = $1 RETURNING *`,
+      [name, paused]
+    );
+    return rows.length === 0 ? null : rowToJobType(rows[0]);
+  }
+
+  async deleteJobType(name: string): Promise<boolean> {
+    const result = await this.pool.query(`DELETE FROM job_types WHERE name = $1`, [name]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async listChildJobs(parentJobId: string, limit: number): Promise<JobPage> {
+    const [page, count] = await Promise.all([
+      // Insertion order. A fanout inserts all its children in ONE
+      // transaction, so they share created_at (now() is the transaction's
+      // start); the id of each child's first history event (a sequence,
+      // written by the insert trigger) breaks the tie in insert order.
+      this.pool.query(
+        `SELECT j.* FROM jobs j
+         LEFT JOIN LATERAL (SELECT min(e.id) AS first_event FROM job_events e WHERE e.job_id = j.id) fe ON true
+         WHERE j.parent_job_id = $1
+         ORDER BY j.created_at, fe.first_event, j.id
+         LIMIT $2`,
+        [parentJobId, limit]
+      ),
+      this.pool.query(`SELECT count(*)::int AS total FROM jobs WHERE parent_job_id = $1`, [parentJobId]),
+    ]);
+    return { jobs: page.rows.map(rowToJob), total: count.rows[0].total };
+  }
+
   // Compare-and-set on status. The single UPDATE ... WHERE status =
   // $from is the whole transition: Postgres row-locks the row for the
   // statement, so two concurrent callers (or a caller racing a worker's
@@ -741,10 +826,14 @@ async function insertJob(db: Queryable, newJob: NewJob): Promise<{ job: Job; ins
   // explicit runAt (a caller-chosen instant) comes from outside.
   const runAt = newJob.runAt ?? null;
   const delayMs = newJob.delayMs ?? 0;
-  const maxAttempts = newJob.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-  const priority = newJob.priority ?? 0;
+  // null = "not set by the caller": the job type's default applies, then
+  // the global one (Phase 9). Resolved in SQL so every insert path
+  // (API, scheduler, fanout) gets the same defaults.
+  const maxAttempts = newJob.maxAttempts ?? null;
+  const priority = newJob.priority ?? null;
   const idempotencyKey = newJob.idempotencyKey ?? null;
   const partitionKey = newJob.partitionKey ?? null;
+  const parentJobId = newJob.parentJobId ?? null;
 
   if (partitionKey !== null) {
     // Serialize enqueues per key until the caller's transaction commits
@@ -762,12 +851,28 @@ async function insertJob(db: Queryable, newJob: NewJob): Promise<{ job: Job; ins
   // a freshly inserted row (an updated row has a nonzero xmax), which
   // tells the caller whether this call created the job.
   const { rows } = await db.query(
-    `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts, partition_key, partition_seq)
-     VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now() + $7 * interval '1 millisecond'), $6,
-             $8::text, CASE WHEN $8::text IS NULL THEN NULL ELSE nextval('job_partition_seq') END)
+    `INSERT INTO jobs (job_type, payload, priority, idempotency_key, run_at, max_attempts,
+                      partition_key, partition_seq, parent_job_id)
+     VALUES ($1, $2,
+             COALESCE($3::int, (SELECT default_priority FROM job_types WHERE name = $1), 0),
+             $4, COALESCE($5::timestamptz, now() + $7 * interval '1 millisecond'),
+             COALESCE($6::int, (SELECT default_max_attempts FROM job_types WHERE name = $1), $9::int),
+             $8::text, CASE WHEN $8::text IS NULL THEN NULL ELSE nextval('job_partition_seq') END,
+             $10::uuid)
      ON CONFLICT (idempotency_key) DO UPDATE SET id = jobs.id
      RETURNING *, (xmax = 0) AS inserted`,
-    [newJob.jobType, JSON.stringify(newJob.payload), priority, idempotencyKey, runAt, maxAttempts, delayMs, partitionKey]
+    [
+      newJob.jobType,
+      JSON.stringify(newJob.payload),
+      priority,
+      idempotencyKey,
+      runAt,
+      maxAttempts,
+      delayMs,
+      partitionKey,
+      DEFAULT_MAX_ATTEMPTS,
+      parentJobId,
+    ]
   );
   return { job: rowToJob(rows[0]), inserted: rows[0].inserted };
 }
@@ -784,6 +889,21 @@ function rowToJobEvent(row: any): JobEvent {
     error: row.error,
     durationMs: row.duration_ms,
     at: row.at,
+  };
+}
+
+function rowToJobType(row: any): JobTypeDef {
+  return {
+    name: row.name,
+    kind: row.kind,
+    config: row.config,
+    description: row.description,
+    defaultPriority: row.default_priority,
+    defaultMaxAttempts: row.default_max_attempts,
+    timeoutMs: row.timeout_ms,
+    paused: row.paused,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -823,6 +943,8 @@ function rowToJob(row: any): Job {
     lastError: row.last_error,
     partitionKey: row.partition_key,
     partitionSeq: row.partition_seq === null ? null : Number(row.partition_seq), // bigint arrives as a string
+    result: row.result ?? null,
+    parentJobId: row.parent_job_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

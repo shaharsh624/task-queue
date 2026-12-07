@@ -164,7 +164,7 @@ function ScheduleForm({ onSaved }: { onSaved: (name: string) => void }) {
       <span className="hint">5 fields (min hour day month weekday), or 6 with leading seconds.</span>
       <label>
         Job type
-        <input value={jobType} onChange={(e) => setJobType(e.target.value)} required />
+        <input value={jobType} onChange={(e) => setJobType(e.target.value)} required list="job-type-options" />
       </label>
       <label>
         Payload (JSON)

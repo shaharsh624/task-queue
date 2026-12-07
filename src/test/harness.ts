@@ -124,6 +124,10 @@ export function superviseWorker(label: string, env: Record<string, string>, prel
     get deaths() {
       return deaths;
     },
+    // Kill the current worker like a crash would (it gets restarted).
+    async killCurrent() {
+      await kill(current);
+    },
     async stop() {
       running = false;
       await kill(current);

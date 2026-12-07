@@ -20,5 +20,15 @@ services:
       timeout: 3s
       retries: 10
 
+  # Local SMTP sink for the `email` job kind (Phase 9). Catches every
+  # message instead of delivering it: SMTP on 1025, web UI + API on 8025
+  # (http://localhost:8025). Workers use SMTP_URL=smtp://localhost:1025.
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: taskqueue-mailpit
+    ports:
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+
 volumes:
   taskqueue-pgdata:

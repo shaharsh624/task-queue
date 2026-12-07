@@ -110,10 +110,23 @@ function JobDetail({ job, now }: { job: Job; now: number }) {
         <dd className="mono">{job.partitionKey ? `${job.partitionKey} · #${job.partitionSeq}` : "—"}</dd>
         <dt>Claimed by</dt>
         <dd className="mono">{job.claimedBy ?? "—"}</dd>
-        <dt>Lease expires</dt>
-        <dd>{relative(job.leaseExpiresAt, now)}</dd>
+        {/* Only meaningful while a worker holds it; a finished job may still carry the last lease. */}
+        {job.status === "claimed" && (
+          <>
+            <dt>Lease expires</dt>
+            <dd>{relative(job.leaseExpiresAt, now)}</dd>
+          </>
+        )}
         <dt>Updated</dt>
         <dd>{relative(job.updatedAt, now)}</dd>
+        {job.parentJobId && (
+          <>
+            <dt>Created by</dt>
+            <dd className="mono" title={job.parentJobId}>
+              job {shortId(job.parentJobId)} (fanout)
+            </dd>
+          </>
+        )}
         {job.lastError && (
           <>
             <dt>Last error</dt>
@@ -124,6 +137,12 @@ function JobDetail({ job, now }: { job: Job; now: number }) {
       <div>
         <div className="detail-label">Payload</div>
         <pre className="payload">{JSON.stringify(job.payload, null, 2)}</pre>
+        {job.result !== null && job.result !== undefined && (
+          <>
+            <div className="detail-label result-label">Result</div>
+            <pre className="payload result">{JSON.stringify(job.result, null, 2)}</pre>
+          </>
+        )}
       </div>
       <div className="detail-history">
         <div className="detail-label">History</div>

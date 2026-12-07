@@ -72,6 +72,11 @@ registry.register("test.credit", credit(() => "credit"));
 // double-credits. Proves the test can fail, and that the KEY is the contract.
 registry.register("test.credit-naive", credit((attempt) => `credit-attempt-${attempt}`));
 
+// ---- Phase 9: results ----
+
+// Returns a value: the worker must store it as the job's result.
+registry.register("test.returns", async (payload, ctx) => ({ echo: payload, attempt: ctx.attempt }));
+
 // ---- Phase 8: partitioning ----
 
 // Independent witness for "one at a time per key". While it runs, the

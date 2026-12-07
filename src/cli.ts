@@ -10,7 +10,7 @@ import { PostgresStore } from "./store/postgresStore";
 const DB_URL =
   process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue";
 
-function parseArgs(): { type: string; payload: string; priority: number; partitionKey: string | null } {
+function parseArgs(): { type: string; payload: string; priority: number | undefined; partitionKey: string | null } {
   const args = process.argv.slice(2);
   const get = (flag: string, fallback: string) => {
     const prefix = `--${flag}=`;
@@ -21,7 +21,8 @@ function parseArgs(): { type: string; payload: string; priority: number; partiti
   return {
     type: get("type", "example.job"),
     payload: get("payload", "{}"),
-    priority: parseInt(get("priority", "0"), 10),
+    // Omitted = the job type's default priority (Phase 9).
+    priority: get("priority", "") === "" ? undefined : parseInt(get("priority", ""), 10),
     partitionKey: get("partition-key", "") || null,
   };
 }

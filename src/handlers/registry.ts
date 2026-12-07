@@ -32,7 +32,9 @@ export interface HandlerContext {
 
 // Handlers must be idempotent (invariant 2): the same job can run more
 // than once, after a crash or a lost lease.
-export type JobHandler = (payload: unknown, ctx: HandlerContext) => Promise<void>;
+// Whatever the handler resolves to is stored as the job's result
+// (Phase 9). Must be JSON-serializable; resolve nothing for no result.
+export type JobHandler = (payload: unknown, ctx: HandlerContext) => Promise<unknown>;
 
 export class HandlerRegistry {
   private handlers = new Map<string, JobHandler>();

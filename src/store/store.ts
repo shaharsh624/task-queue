@@ -3,8 +3,10 @@ import {
   JobEvent,
   JobPage,
   JobStats,
+  JobTypeDef,
   ListJobsQuery,
   NewJob,
+  NewJobTypeDef,
   QueueMetrics,
   ReplayFilter,
   TransitionResult,
@@ -44,6 +46,11 @@ export interface SweepResult {
 // Don't BEGIN/COMMIT inside it: runEffectOnce owns the transaction.
 export interface EffectTx {
   query<R = any>(sql: string, params?: unknown[]): Promise<{ rows: R[]; rowCount: number }>;
+  // Enqueue a job inside the effect's transaction (Phase 9, fanout): the
+  // child jobs and the ledger row commit together, so a re-delivered
+  // parent can't create a second set. Same insert path as enqueue().
+  // Call sequentially (one connection), not with Promise.all.
+  enqueue(newJob: NewJob): Promise<Job>;
 }
 
 export interface EffectOutcome<T> {
@@ -68,7 +75,8 @@ export interface Store {
   // work if so.
   heartbeat(jobId: string, workerId: string, extendMs: number): Promise<void>;
 
-  // Marks a job SUCCEEDED.
+  // Marks a job SUCCEEDED and stores what the run produced (Phase 9).
+  // `result` must be JSON-serializable; undefined is stored as NULL.
   complete(jobId: string, workerId: string, result?: unknown): Promise<void>;
 
   // Marks a job FAILED. Depending on retry budget and `retryable`,
@@ -175,5 +183,26 @@ export interface Store {
   // all" at the same moment gets the REST, never the same jobs again.
   // Returns the replayed jobs.
   replayDeadLetters(filter: ReplayFilter): Promise<Job[]>;
+
+  // ---- Job types (Phase 9) ----
+
+  listJobTypes(): Promise<JobTypeDef[]>;
+  getJobType(name: string): Promise<JobTypeDef | null>;
+
+  // Create or replace by name (declarative, like schedules). Shape of
+  // `config` is the caller's job to validate (the API does, with
+  // src/executors/validate.ts); the database only checks name and kind.
+  upsertJobType(input: NewJobTypeDef): Promise<JobTypeDef>;
+
+  // Paused types' jobs stay pending: claim() skips them. Returns null if
+  // no type has this name.
+  setJobTypePaused(name: string, paused: boolean): Promise<JobTypeDef | null>;
+
+  // Existing jobs of the type are untouched. Returns false if not found.
+  deleteJobType(name: string): Promise<boolean>;
+
+  // Direct children of a job (fanout), oldest first, at most `limit`,
+  // plus the total count.
+  listChildJobs(parentJobId: string, limit: number): Promise<JobPage>;
 }
 

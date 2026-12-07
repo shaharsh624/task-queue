@@ -136,7 +136,7 @@ table.jobs { width: 100%; border-collapse: collapse; }
 .sidebar { display: flex; flex-direction: column; gap: 20px; }
 .enqueue { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .enqueue label, .schedule-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
-.enqueue input, .enqueue textarea, .schedule-form input, .schedule-form textarea {
+.enqueue input, .enqueue textarea, .schedule-form input, .schedule-form textarea, .schedule-form select {
   font: inherit; font-size: 14px; color: var(--text); background: var(--surface);
   border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; width: 100%;
 }
@@ -212,6 +212,28 @@ table.jobs { width: 100%; border-collapse: collapse; }
 .timeline-time { margin-left: auto; font-size: 12px; }
 .timeline-meta { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; }
 .timeline-error { font-size: 12px; margin-top: 2px; word-break: break-word; }
+
+/* Phase 9: job types */
+.kind {
+  display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 11px; font-weight: 500; line-height: 17px;
+  vertical-align: 1px; color: var(--kind-color, var(--muted));
+  background: color-mix(in srgb, var(--kind-color, var(--muted)) 14%, transparent);
+}
+.kind[data-kind="http"] { --kind-color: var(--accent); }
+.kind[data-kind="email"] { --kind-color: var(--s-succeeded); }
+.kind[data-kind="script"] { --kind-color: var(--s-claimed); }
+.kind[data-kind="sql"] { --kind-color: var(--s-dead_letter); }
+.kind[data-kind="fanout"] { --kind-color: var(--s-pending); }
+.job-types .schedule-meta { overflow-wrap: anywhere; }
+.type-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 128px; }
+.picker { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; margin-top: -4px; }
+.chip {
+  font: inherit; font-family: var(--mono); font-size: 11.5px; padding: 2px 8px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.chip:hover { border-color: var(--accent); }
+.result-label { margin-top: 10px; }
+.payload.result { max-height: 280px; }
 
 /* Phase 8: partition key tag under the job type */
 .partition {

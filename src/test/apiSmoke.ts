@@ -65,6 +65,12 @@ async function main() {
   check("bogus status filter -> 400", (await call("GET", "/api/jobs?status=bogus")).status === 400);
   check("limit out of range -> 400", (await call("GET", "/api/jobs?limit=0")).status === 400);
 
+  // Since Phase 9 the API only accepts known job types: register the
+  // ones this test enqueues (kind 'code', like a code handler would be).
+  for (const t of ["basic", "idem", "part", "race", "delayed", "dlq"]) {
+    await call("PUT", `/api/job-types/${tag}.${t}`, { kind: "code" });
+  }
+
   console.log("enqueue / get / list");
   const created = await call("POST", "/api/jobs", { jobType: `${tag}.basic`, payload: { n: 1 }, priority: 3 });
   check("enqueue -> 201 pending", created.status === 201 && created.json?.status === "pending", created);
@@ -184,6 +190,67 @@ async function main() {
     check("retry again -> 409 (now pending)", r2.status === 409 && r2.json?.currentStatus === "pending", r2);
     // Don't leave a max-priority job behind for real workers.
     await call("POST", `/api/jobs/${dl.json.id}/cancel`);
+  }
+
+  console.log("job types (Phase 9)");
+  const unknown = await call("POST", "/api/jobs", { jobType: `${tag}.never-defined` });
+  check("enqueue of an unknown job type -> 400 naming it", unknown.status === 400 && /unknown job type/.test(unknown.json?.error), unknown.json);
+  const unknownSched = await call("PUT", `/api/schedules/${tag}-s2`, { cronExpr: "* * * * *", jobType: `${tag}.never-defined` });
+  check("schedule for an unknown job type -> 400", unknownSched.status === 400, unknownSched.json);
+  const badKind = await call("PUT", `/api/job-types/${tag}.x`, { kind: "ftp" });
+  check("unknown kind -> 400", badKind.status === 400, badKind.json);
+  const badCfg = await call("PUT", `/api/job-types/${tag}.x`, { kind: "http", config: { url: "ftp://nope", method: "BREW" } });
+  check(
+    "invalid http config -> 400 listing every problem",
+    badCfg.status === 400 && Array.isArray(badCfg.json?.problems) && badCfg.json.problems.length === 2,
+    badCfg.json
+  );
+  const traversal = await call("PUT", `/api/job-types/${tag}.x`, { kind: "script", config: { script: "../escape.js" } });
+  check("script path outside the scripts folder -> 400", traversal.status === 400, traversal.json);
+  const badPlaceholder = await call("PUT", `/api/job-types/${tag}.x`, { kind: "http", config: { url: "https://x.test/{{env.HOME}}" } });
+  check("unknown template root -> 400 at save time", badPlaceholder.status === 400 && /env\.HOME/.test(badPlaceholder.json?.error), badPlaceholder.json);
+  check("bad type name -> 400", (await call("PUT", "/api/job-types/bad%20name!", { kind: "code" })).status === 400);
+
+  const typeName = `${tag}.hook`;
+  const defined = await call("PUT", `/api/job-types/${typeName}`, {
+    kind: "http",
+    config: { url: "https://example.test/hook/{{payload.id}}", body: { id: "{{payload.id}}" } },
+    description: "smoke",
+    defaultPriority: 4,
+    defaultMaxAttempts: 2,
+    timeoutMs: 1500,
+  });
+  check(
+    "PUT a valid http type -> 200 with its defaults",
+    defined.status === 200 && defined.json?.kind === "http" && defined.json.defaultPriority === 4 && defined.json.timeoutMs === 1500,
+    defined.json
+  );
+  check("GET /api/job-types lists it", (await call("GET", "/api/job-types")).json?.some((t: any) => t.name === typeName));
+  check("GET /api/job-types/:name returns it", (await call("GET", `/api/job-types/${typeName}`)).json?.name === typeName);
+  const catalog = await call("GET", "/api/job-types-catalog");
+  check(
+    "catalog lists kinds, the example script and the example query",
+    catalog.json?.kinds?.includes("fanout") && catalog.json.scripts?.includes("hello.js") && catalog.json.queries?.includes("jobs-by-status.sql"),
+    catalog.json
+  );
+  const typed = await call("POST", "/api/jobs", { jobType: typeName, payload: { id: 1 } });
+  check(
+    "enqueue without priority/maxAttempts gets the type's defaults",
+    typed.status === 201 && typed.json?.priority === 4 && typed.json.maxAttempts === 2 && typed.json.result === null,
+    typed.json
+  );
+  const kids = await call("GET", `/api/jobs/${typed.json.id}/children`);
+  check("GET /api/jobs/:id/children -> empty page for a non-fanout job", kids.status === 200 && kids.json?.total === 0, kids.json);
+  await call("POST", `/api/jobs/${typed.json.id}/cancel`);
+  const paused = await call("PATCH", `/api/job-types/${typeName}`, { paused: true });
+  check("PATCH paused=true -> paused", paused.status === 200 && paused.json?.paused === true, paused.json);
+  check("PATCH with non-boolean -> 400", (await call("PATCH", `/api/job-types/${typeName}`, { paused: "yes" })).status === 400);
+  check("DELETE type -> 204", (await call("DELETE", `/api/job-types/${typeName}`)).status === 204);
+  check("...then enqueueing it -> 400", (await call("POST", "/api/jobs", { jobType: typeName })).status === 400);
+  check("DELETE again -> 404", (await call("DELETE", `/api/job-types/${typeName}`)).status === 404);
+
+  for (const t of ["basic", "idem", "part", "race", "delayed", "dlq"]) {
+    await call("DELETE", `/api/job-types/${tag}.${t}`);
   }
 
   await pool.end();

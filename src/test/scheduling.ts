@@ -127,10 +127,14 @@ async function main() {
     { runAt: iso(coalesced[0]?.run_at), staleSlot: iso(staleSlot) }
   );
   const afterFire = (await store.listSchedules()).find((s) => s.id === every1s.id)!;
+  // "now" from the DATABASE clock, like the scheduler itself: Docker's
+  // clock runs seconds behind Windows (measured 1.6s, later 2.5s), and
+  // comparing a DB timestamp with Date.now() made this check flaky.
+  const dbNow: Date = (await pool.query(`SELECT now() AS n`)).rows[0].n;
   check(
     "next_run_at jumped past now (missed slots skipped)",
-    afterFire.nextRunAt !== null && afterFire.nextRunAt.getTime() > Date.now() - 2000 && afterFire.lastSlot?.getTime() === staleSlot.getTime(),
-    { nextRunAt: iso(afterFire.nextRunAt), lastSlot: iso(afterFire.lastSlot) }
+    afterFire.nextRunAt !== null && afterFire.nextRunAt.getTime() > dbNow.getTime() - 1000 && afterFire.lastSlot?.getTime() === staleSlot.getTime(),
+    { nextRunAt: iso(afterFire.nextRunAt), lastSlot: iso(afterFire.lastSlot), dbNow: iso(dbNow) }
   );
 
   // Fire the SAME slot again (as if the advance had been lost): only the
@@ -194,12 +198,13 @@ async function main() {
     before: jobs.length,
     after: (await jobsForSchedule(every2s.id)).length,
   });
+  const enableNow: Date = (await pool.query(`SELECT now() AS n`)).rows[0].n; // DB clock, see above
   const reenabled = await store.setScheduleEnabled(every2s.name, true);
   const countAtEnable = (await jobsForSchedule(every2s.id)).length;
   check(
     "re-enabling schedules the next slot after now (no backfill of the paused window)",
-    reenabled !== null && reenabled.nextRunAt!.getTime() > Date.now() - 1000 && countAtEnable === jobs.length,
-    { nextRunAt: iso(reenabled?.nextRunAt), countAtEnable }
+    reenabled !== null && reenabled.nextRunAt!.getTime() > enableNow.getTime() && countAtEnable === jobs.length,
+    { nextRunAt: iso(reenabled?.nextRunAt), dbNow: iso(enableNow), countAtEnable }
   );
   await store.deleteSchedule(every2s.name);
 

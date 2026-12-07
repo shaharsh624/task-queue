@@ -363,3 +363,97 @@ possible at all (details in the file).
 The last row is the known limit of this design. Every claim walks past the hot key's blocked
 rows (about 1ms per 2,000) before reaching other work. A per-key "head" table would remove that
 walk, at the cost of more writes on every transition; it isn't built.
+
+## Phase 9: job types as data (HTTP, email, script, SQL, fanout)
+
+```powershell
+Get-Content migrations\0010_job_results.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+Get-Content migrations\0011_job_types.sql | docker exec -i taskqueue-postgres psql -U taskqueue -d taskqueue
+docker compose up -d   # now also starts Mailpit: SMTP on 1025, inbox UI at http://localhost:8025
+```
+
+A **job type** is a row in `job_types`: a name, a **kind**, a kind-specific
+`config`, and defaults (priority, max attempts, timeout). Every kind except
+`code` runs a built-in executor, so a new type needs **no code change**:
+create it in the dashboard's *Job types* panel (or `PUT /api/job-types/<name>`),
+then enqueue jobs of it.
+
+| Kind | What one job does | Result stored on the job | Duplicates under redelivery |
+|---|---|---|---|
+| `http` | one request (method, URL, headers, query, body) | status, key headers, body (parsed JSON), capped at 64 KB | same `Idempotency-Key: <jobId>:http` on every delivery; the downstream dedupes |
+| `email` | one message over SMTP (`SMTP_URL`) | message id, accepted/rejected | sent inside the effects ledger: concurrent or later deliveries don't resend; a crash in the milliseconds between "accepted" and "ledger committed" can |
+| `script` | runs a file from `scripts/` (payload on stdin, no shell) | exit code, stdout (parsed if JSON), stderr, capped | the script gets `TQ_EFFECT_KEY` to pass downstream; scripts must be idempotent |
+| `sql` | runs a saved query from `queries/` with bound parameters | rows (up to `maxRows`), row count | on the `queue` connection the query and the ledger commit together: **exactly once**. Other connections (`TQ_SQL_<NAME>`) are at-least-once, optionally read-only |
+| `fanout` | creates one child job per item | child count and ids | children are inserted inside the ledger, each with key `<parentId>:fanout:<i>`: one set of children, ever |
+| `code` | a handler registered in `src/handlers` | whatever the handler returns | as the handler implements it |
+
+Config values are templates filled from the job:
+`{{payload.to}}`, `{{job.id}}`, `{{secret.SLACK}}` (reads the worker's
+`TQ_SECRET_SLACK`, and only `TQ_SECRET_*` variables), and `{{item}}`/`{{index}}`
+in a fanout's child template. A value that is exactly one placeholder keeps its
+type (`"{{payload.items}}"` stays a list). Filters: `| url`, `| json`. It's
+substitution only, never evaluation.
+
+```powershell
+# A Slack notifier, then a job for it
+Invoke-RestMethod -Method Put http://localhost:3001/api/job-types/slack.notify -ContentType application/json `
+  -Body '{"kind":"http","config":{"url":"{{secret.SLACK_WEBHOOK_URL}}","body":{"text":"{{payload.text}}"}},"defaultMaxAttempts":3}'
+Invoke-RestMethod -Method Post http://localhost:3001/api/jobs -ContentType application/json `
+  -Body '{"jobType":"slack.notify","payload":{"text":"deploy finished"}}'
+```
+
+Rules that apply to every kind:
+
+- **Retry or give up.** Network errors, timeouts, HTTP 408/429/5xx, SMTP 4xx,
+  non-zero script exits and transient SQL errors (connection, deadlock,
+  serialization) are retried with the usual backoff. HTTP 4xx, SMTP 5xx, script
+  exit 64, SQL syntax/constraint/read-only errors, a missing payload field or
+  secret, and an invalid config are terminal: dead-lettered at once.
+- **Timeout.** `timeoutMs` bounds one run. The worker aborts it (fetch is
+  cancelled, the script's whole process tree is killed, the query is cancelled
+  by `statement_timeout`) and records a retryable "timed out".
+- **Pause.** A paused type's jobs stay pending; workers skip them. A paused job
+  that heads its partition still holds the key.
+- **Edits apply to jobs that haven't run yet.** A job reads its type when it
+  runs (workers cache types for `JOB_TYPE_CACHE_MS`, 5s).
+- **The API only accepts known types.** `POST /api/jobs` and schedules refuse a
+  type with no row. A handler that lives in code gets a `code` row (the demo
+  handlers are seeded by migration 0011). A registered code handler always wins
+  over a row of the same name.
+
+Safety model: the dashboard has no login, and anyone who can edit a job type
+can make workers send requests and email. So a type can never *supply code*: a
+script or query is chosen by file name from `scripts/` or `queries/` (bare
+names only, checked again on the worker, symlinks resolved), payload values are
+passed as arguments or bound parameters and never parsed as shell or SQL, and
+scripts don't inherit the worker's secrets or `DATABASE_URL`. Adding a script
+or query is a code change. Still: run this on a trusted network only, and don't
+expose the API.
+
+Prove it (no other workers, empty queue, Mailpit running; ~70s):
+
+```powershell
+npx ts-node src/test/jobTypes.ts
+```
+
+57 checks across all kinds. The interesting ones: a worker killed mid-request
+makes the HTTP call go out twice with the **same** idempotency key; 10
+concurrent deliveries of one email job send one message (checked in Mailpit's
+API); 10 concurrent deliveries of one SQL job credit an account once; 2
+concurrent deliveries of a fanout create one set of children; a timed-out
+script's grandchild process is gone too; `../escape.js` is refused even when
+the row bypasses the API.
+
+Each guarantee was checked by breaking it on purpose and re-running the test:
+
+| Mutation | Caught by |
+|---|---|
+| Idempotency-Key per attempt instead of per job | the duplicate-delivery check (keys `…:http-1`, `…:http-2`) |
+| HTTP 4xx treated as retryable | the 404 check (job retried instead of dead-lettered) |
+| on timeout, kill only the script, not its tree | the grandchild check |
+| script name rule weakened | only the save-time check: the worker's folder check still refuses the file (two independent layers) |
+| name rule weakened **and** folder check removed | `../escape.js` runs: the escape check |
+| email / sql effect name made unique per run | the 10-concurrent-deliveries checks (10 emails, 10 credits) |
+| fanout effect name made unique per run | children still 4 (the per-child keys hold); only the "one replayed" check notices |
+| ...and the per-child keys too | 8 children for one parent |
+| paused filter removed from `claim()` | the paused-type and held-key checks |

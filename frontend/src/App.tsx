@@ -3,6 +3,7 @@ import { api } from "./api";
 import { DeadLetterPanel } from "./components/DeadLetterPanel";
 import { EnqueueForm } from "./components/EnqueueForm";
 import { JobsTable } from "./components/JobsTable";
+import { JobTypesPanel } from "./components/JobTypesPanel";
 import { MetricsStrip } from "./components/MetricsStrip";
 import { SchedulesPanel } from "./components/SchedulesPanel";
 import { StatTiles } from "./components/StatTiles";
@@ -19,18 +20,20 @@ export function App() {
   const [live, setLive] = useState(true);
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [enqueuePreset, setEnqueuePreset] = useState<{ jobType: string; nonce: number } | null>(null);
 
   // Stats and the job page are fetched together so the tile counts and
   // the table always come from the same poll tick.
   const { data, error, lastUpdated, refresh } = usePolling(
     async (signal) => {
-      const [stats, page, schedules, metrics] = await Promise.all([
+      const [stats, page, schedules, metrics, jobTypes] = await Promise.all([
         api.stats(signal),
         api.listJobs({ status, limit: PAGE_SIZE, offset }, signal),
         api.schedules(signal),
         api.metrics(METRICS_WINDOW_S, signal),
+        api.jobTypes(signal),
       ]);
-      return { stats, page, schedules, metrics };
+      return { stats, page, schedules, metrics, jobTypes };
     },
     { intervalMs: POLL_MS, enabled: live, key: `${status ?? "all"}:${offset}` }
   );
@@ -147,8 +150,18 @@ export function App() {
 
         <aside className="sidebar">
           <EnqueueForm
+            types={data?.jobTypes ?? null}
+            preset={enqueuePreset}
             onEnqueued={(text) => {
               setNotice({ kind: "ok", text });
+              refresh();
+            }}
+          />
+          <JobTypesPanel
+            types={data?.jobTypes ?? null}
+            onUse={(name) => setEnqueuePreset({ jobType: name, nonce: Date.now() })}
+            onChanged={(msg) => {
+              setNotice(msg);
               refresh();
             }}
           />
@@ -169,6 +182,16 @@ export function App() {
           />
         </aside>
       </div>
+
+      {/* Shared suggestions for every "job type" input (enqueue, schedules). */}
+      <datalist id="job-type-options">
+        {data?.jobTypes.map((t) => (
+          <option key={t.name} value={t.name}>
+            {t.kind}
+            {t.description ? ` · ${t.description}` : ""}
+          </option>
+        ))}
+      </datalist>
 
       {notice && (
         <div className={`toast toast-${notice.kind}`} role="status">

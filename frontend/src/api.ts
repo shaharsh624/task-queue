@@ -4,6 +4,9 @@ import type {
   JobPage,
   JobStats,
   JobStatus,
+  JobType,
+  JobTypeCatalog,
+  JobTypeInput,
   NewJobInput,
   QueueMetrics,
   Schedule,
@@ -79,4 +82,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+
+  // ---- Phase 9 ----
+
+  jobTypes: (signal?: AbortSignal) => request<JobType[]>("/api/job-types", { signal }),
+
+  jobTypeCatalog: (signal?: AbortSignal) => request<JobTypeCatalog>("/api/job-types-catalog", { signal }),
+
+  putJobType: (name: string, input: JobTypeInput) =>
+    request<JobType>(`/api/job-types/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(input) }),
+
+  setJobTypePaused: (name: string, paused: boolean) =>
+    request<JobType>(`/api/job-types/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify({ paused }) }),
+
+  deleteJobType: (name: string) => request<null>(`/api/job-types/${encodeURIComponent(name)}`, { method: "DELETE" }),
+
+  children: (id: string, signal?: AbortSignal) => request<JobPage>(`/api/jobs/${id}/children?limit=20`, { signal }),
 };

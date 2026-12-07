@@ -1,6 +1,16 @@
 import cors from "cors";
 import express, { NextFunction, Request, RequestHandler, Response } from "express";
-import { JOB_STATUSES, JobStatus, NewJob, TransitionResult } from "../job/types";
+import { listCatalog } from "../executors/catalog";
+import { ConfigError, validateConfig } from "../executors/validate";
+import {
+  JOB_STATUSES,
+  JOB_TYPE_KINDS,
+  JobStatus,
+  JobTypeKind,
+  NewJob,
+  NewJobTypeDef,
+  TransitionResult,
+} from "../job/types";
 import { InvalidScheduleError } from "../schedule/cron";
 import { NewSchedule } from "../schedule/types";
 import { Store } from "../store/store";
@@ -27,6 +37,16 @@ import { renderPrometheus } from "./prometheus";
 //   GET  /api/metrics?window=300   queue health snapshot (JSON)
 //   POST /api/dead-letter/replay   { jobType?, limit? }  bulk dead_letter -> pending
 //   GET  /metrics                  same snapshot, Prometheus text format
+//   GET  /api/jobs/:id/children    jobs created by this one (fanout)
+//   GET    /api/job-types
+//   GET    /api/job-types-catalog  kinds, scripts and saved queries available
+//   GET    /api/job-types/:name
+//   PUT    /api/job-types/:name    { kind, config?, description?, defaultPriority?, defaultMaxAttempts?, timeoutMs?, paused? }
+//   PATCH  /api/job-types/:name    { paused }
+//   DELETE /api/job-types/:name
+//
+// POST /api/jobs and PUT /api/schedules only accept job types that exist
+// in job_types (Phase 9).
 
 export interface AppOptions {
   corsOrigin: string | string[];
@@ -115,8 +135,74 @@ export function createApp(store: Store, opts: AppOptions) {
   app.post(
     "/api/jobs",
     asyncHandler(async (req, res) => {
-      const job = await store.enqueue(parseNewJob(req.body));
+      const newJob = parseNewJob(req.body);
+      await requireJobType(store, newJob.jobType);
+      const job = await store.enqueue(newJob);
       res.status(201).json(job);
+    })
+  );
+
+  app.get(
+    "/api/jobs/:id/children",
+    asyncHandler(async (req, res) => {
+      const limit = parseIntInRange(req.query.limit, "limit", 1, 200, 50);
+      res.json(await store.listChildJobs(parseJobId(req.params.id), limit));
+    })
+  );
+
+  // ---- Job types (Phase 9) ----
+
+  app.get(
+    "/api/job-types",
+    asyncHandler(async (_req, res) => {
+      res.json(await store.listJobTypes());
+    })
+  );
+
+  // What a type can reference (scripts, saved queries) and which kinds
+  // exist, for the dashboard's form. Declared before /:name so "catalog"
+  // isn't read as a type name.
+  app.get("/api/job-types-catalog", (_req, res) => {
+    res.json(listCatalog());
+  });
+
+  app.get(
+    "/api/job-types/:name",
+    asyncHandler(async (req, res) => {
+      const def = await store.getJobType(parseTypeName(req.params.name));
+      if (!def) throw new HttpError(404, "job type not found");
+      res.json(def);
+    })
+  );
+
+  // PUT, like schedules: the name is the identity, the body the whole
+  // definition. The config is validated here, against the same rules the
+  // executor applies when a job runs, so a broken type is refused when
+  // it's saved instead of dead-lettering jobs later.
+  app.put(
+    "/api/job-types/:name",
+    asyncHandler(async (req, res) => {
+      res.json(await store.upsertJobType(parseJobTypeDef(parseTypeName(req.params.name), req.body)));
+    })
+  );
+
+  app.patch(
+    "/api/job-types/:name",
+    asyncHandler(async (req, res) => {
+      const paused = (req.body as { paused?: unknown } | undefined)?.paused;
+      if (typeof paused !== "boolean") throw new HttpError(400, "body must be { paused: boolean }");
+      const def = await store.setJobTypePaused(parseTypeName(req.params.name), paused);
+      if (!def) throw new HttpError(404, "job type not found");
+      res.json(def);
+    })
+  );
+
+  app.delete(
+    "/api/job-types/:name",
+    asyncHandler(async (req, res) => {
+      const deleted = await store.deleteJobType(parseTypeName(req.params.name));
+      if (!deleted) throw new HttpError(404, "job type not found");
+      res.status(204).end();
     })
   );
 
@@ -151,7 +237,9 @@ export function createApp(store: Store, opts: AppOptions) {
   app.put(
     "/api/schedules/:name",
     asyncHandler(async (req, res) => {
-      const schedule = await store.upsertSchedule(parseNewSchedule(parseScheduleName(req.params.name), req.body));
+      const input = parseNewSchedule(parseScheduleName(req.params.name), req.body);
+      await requireJobType(store, input.jobType);
+      const schedule = await store.upsertSchedule(input);
       res.json(schedule);
     })
   );
@@ -334,12 +422,72 @@ function parseNewJob(body: unknown): NewJob {
     // Payload is opaque to the queue; any JSON value is fine. Missing
     // becomes {} because the column is NOT NULL.
     payload: b.payload === undefined ? {} : b.payload,
-    priority: parseIntInRange(b.priority, "priority", -1_000_000, 1_000_000, 0),
-    maxAttempts: parseIntInRange(b.maxAttempts, "maxAttempts", 1, 100, 5),
+    // Omitted = the job type's default (resolved by the store).
+    priority: parseOptionalInt(b.priority, "priority", -1_000_000, 1_000_000),
+    maxAttempts: parseOptionalInt(b.maxAttempts, "maxAttempts", 1, 100),
     idempotencyKey,
     partitionKey,
     runAt,
     delayMs,
+  };
+}
+
+function parseOptionalInt(raw: unknown, name: string, min: number, max: number): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  return parseIntInRange(raw, name, min, max, 0);
+}
+
+// The API only accepts jobs it knows something can run. Code handlers
+// live in worker processes the API can't see, so "known" means a
+// job_types row (kind 'code' for a code handler). The store itself
+// stays permissive: tests and internal callers enqueue directly.
+async function requireJobType(store: Store, jobType: string): Promise<void> {
+  if (!(await store.getJobType(jobType))) {
+    throw new HttpError(
+      400,
+      `unknown job type '${jobType}': create it under Job types first (kind 'code' for a handler registered in code)`
+    );
+  }
+}
+
+const TYPE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+function parseTypeName(raw: string): string {
+  if (!TYPE_NAME_RE.test(raw)) {
+    throw new HttpError(400, "job type name must be 1-100 chars of letters, digits, '.', '_' or '-'");
+  }
+  return raw;
+}
+
+function parseJobTypeDef(name: string, body: unknown): NewJobTypeDef {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "body must be a JSON object");
+  }
+  const b = body as Record<string, unknown>;
+  if (typeof b.kind !== "string" || !(JOB_TYPE_KINDS as readonly string[]).includes(b.kind)) {
+    throw new HttpError(400, `kind must be one of: ${JOB_TYPE_KINDS.join(", ")}`);
+  }
+  const kind = b.kind as JobTypeKind;
+  const config = b.config === undefined ? {} : b.config;
+  try {
+    validateConfig(kind, config);
+  } catch (err) {
+    if (err instanceof ConfigError) throw new HttpError(400, `invalid config: ${err.message}`, { problems: err.problems });
+    throw err;
+  }
+  if (b.description !== undefined && (typeof b.description !== "string" || b.description.length > 500)) {
+    throw new HttpError(400, "description must be a string (max 500 chars)");
+  }
+  if (b.paused !== undefined && typeof b.paused !== "boolean") throw new HttpError(400, "paused must be a boolean");
+  return {
+    name,
+    kind,
+    config: config as Record<string, unknown>,
+    description: (b.description as string | undefined) ?? "",
+    defaultPriority: parseIntInRange(b.defaultPriority, "defaultPriority", -1_000_000, 1_000_000, 0),
+    defaultMaxAttempts: parseIntInRange(b.defaultMaxAttempts, "defaultMaxAttempts", 1, 100, 5),
+    timeoutMs: parseIntInRange(b.timeoutMs, "timeoutMs", 100, 3_600_000, 30_000),
+    paused: (b.paused as boolean | undefined) ?? false,
   };
 }
 

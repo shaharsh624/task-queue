@@ -31,11 +31,48 @@ export interface Job {
   // Jobs sharing a partitionKey run one at a time, in partitionSeq order.
   partitionKey: string | null;
   partitionSeq: number | null;
+  // Phase 9: what the successful run produced; the job that created this one.
+  result: unknown;
+  parentJobId: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
 export type JobStats = Record<JobStatus, number>;
+
+// ---- Phase 9: job types ----
+
+export const JOB_TYPE_KINDS = ["code", "http", "email", "script", "sql", "fanout"] as const;
+export type JobTypeKind = (typeof JOB_TYPE_KINDS)[number];
+
+export interface JobType {
+  name: string;
+  kind: JobTypeKind;
+  config: Record<string, unknown>;
+  description: string;
+  defaultPriority: number;
+  defaultMaxAttempts: number;
+  timeoutMs: number;
+  paused: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JobTypeInput {
+  kind: JobTypeKind;
+  config: Record<string, unknown>;
+  description?: string;
+  defaultPriority?: number;
+  defaultMaxAttempts?: number;
+  timeoutMs?: number;
+  paused?: boolean;
+}
+
+export interface JobTypeCatalog {
+  kinds: JobTypeKind[];
+  scripts: string[];
+  queries: string[];
+}
 
 export interface JobPage {
   jobs: Job[];

@@ -1,6 +1,7 @@
 import { Pool } from "pg";
-import { registry, TerminalError } from "./handlers";
-import { Job } from "./job/types";
+import { ExecutorDeps, runJobType } from "./executors";
+import { HandlerContext, registry, TerminalError } from "./handlers";
+import { Job, JobTypeDef } from "./job/types";
 import { PostgresStore } from "./store/postgresStore";
 import { LeaseLostError, Store } from "./store/store";
 import { logProcessed } from "./test/processedLog";
@@ -43,10 +44,22 @@ async function main() {
   const store = new PostgresStore(pool);
 
   const workerId = `worker-${process.pid}`;
+  jobTypes.init(store);
   console.log(
     `starting worker ${workerId} (lease=${LEASE_DURATION_MS}ms, heartbeat=${HEARTBEAT_INTERVAL_MS}ms, ` +
       `handlers=${registry.types().join(",")})`
   );
+  // A code handler without a job_types row works, but the API won't
+  // accept jobs for it (it only knows types in the table). Say so once.
+  try {
+    const known = new Set((await store.listJobTypes()).map((t) => t.name));
+    const missing = registry.types().filter((t) => !known.has(t));
+    if (missing.length) {
+      console.log(`note: code handlers with no job_types row (API can't enqueue them): ${missing.join(", ")}`);
+    }
+  } catch (err) {
+    console.error("could not list job types:", err);
+  }
 
   // The core worker loop. This is the one place where Node's
   // single-threaded nature is worth naming explicitly: this loop runs
@@ -105,8 +118,9 @@ async function runClaimedJob(store: Store, pool: Pool, workerId: string, job: Jo
   const heartbeat = startHeartbeat(store, jobId, workerId);
 
   let handlerError: unknown = null;
+  let result: unknown;
   try {
-    await dispatch(store, job, heartbeat.signal);
+    result = await dispatch(store, job, heartbeat.signal);
   } catch (err) {
     handlerError = err;
   } finally {
@@ -122,7 +136,7 @@ async function runClaimedJob(store: Store, pool: Pool, workerId: string, job: Jo
 
   try {
     if (handlerError === null) {
-      await store.complete(jobId, workerId, { ok: true });
+      await store.complete(jobId, workerId, capResult(result));
       if (STRESS_TEST_LOG) await logProcessed(pool, jobId, workerId);
       console.log(`completed job ${jobId}`);
     } else {
@@ -185,23 +199,107 @@ function startHeartbeat(store: Store, jobId: string, workerId: string) {
   };
 }
 
-// Looks up and runs the handler for this job's type. A missing handler
-// is terminal: retrying can't make one appear, and burning the retry
-// budget on backoff would only delay the dead-letter by minutes.
-async function dispatch(store: Store, job: Job, signal: AbortSignal): Promise<void> {
+// Looks up and runs whatever executes this job's type:
+//   1. a code handler registered in this process (always wins, so a
+//      job_types row can never silently replace deployed code);
+//   2. otherwise the type's row in job_types, run by the executor for
+//      its kind (http, email, script, sql, fanout).
+// Neither: terminal. Retrying can't make a handler appear, and burning
+// the retry budget on backoff would only delay the dead-letter.
+//
+// The type's timeout_ms (if it has a row) bounds the run: the handler's
+// signal aborts (fetch stops, scripts are killed, queries are cancelled
+// by statement_timeout) and the worker stops waiting, reporting a
+// retryable "timed out". The lease signal keeps its own meaning: only
+// lease loss makes runClaimedJob abandon the job without writing.
+async function dispatch(store: Store, job: Job, leaseSignal: AbortSignal): Promise<unknown> {
   const handler = registry.get(job.jobType);
-  if (!handler) {
+  const def = await jobTypes.get(job.jobType);
+  if (!handler && (!def || def.kind === "code")) {
     throw new TerminalError(`no handler registered for job type '${job.jobType}'`);
   }
-  console.log(`processing ${job.jobType} with payload ${JSON.stringify(job.payload)}`);
-  await handler(job.payload, {
+
+  const timeout = new AbortController();
+  const signal = AbortSignal.any([leaseSignal, timeout.signal]);
+  const ctx: HandlerContext = {
     jobId: job.id,
     attempt: job.attempts,
     maxAttempts: job.maxAttempts,
     signal,
     once: (effectName, apply) => store.runEffectOnce(job.id, effectName, apply),
     effectKey: (effectName) => `${job.id}:${effectName}`,
+  };
+
+  console.log(
+    `processing ${job.jobType}${handler ? "" : ` (${def!.kind})`} with payload ${JSON.stringify(job.payload)}`
+  );
+  const running = handler ? handler(job.payload, ctx) : runJobType(def!, job, ctx, executorDeps(store));
+  if (!def) return running;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`timed out after ${def.timeoutMs}ms (job type timeout)`);
+      timeout.abort(err);
+      reject(err);
+    }, def.timeoutMs);
   });
+  running.catch(() => {}); // if the timeout wins, the run's own rejection is expected noise
+  try {
+    return await Promise.race([running, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function executorDeps(store: Store): ExecutorDeps {
+  return {
+    jobTypeExists: async (name) => registry.get(name) !== undefined || (await store.getJobType(name)) !== null,
+  };
+}
+
+// Job type definitions, cached briefly: every job needs its type's row,
+// and a DB round trip per job for data that changes rarely is waste.
+// An edit therefore reaches workers within JOB_TYPE_CACHE_MS. Jobs read
+// their type when they RUN, not when they were enqueued, so an edit
+// applies to every job that hasn't run yet.
+const JOB_TYPE_CACHE_MS = envInt("JOB_TYPE_CACHE_MS", 5_000, 0);
+const jobTypes = (() => {
+  const cache = new Map<string, { def: JobTypeDef | null; at: number }>();
+  let store: Store;
+  return {
+    init(s: Store) {
+      store = s;
+    },
+    async get(name: string): Promise<JobTypeDef | null> {
+      const hit = cache.get(name);
+      if (hit && Date.now() - hit.at < JOB_TYPE_CACHE_MS) return hit.def;
+      const def = await store.getJobType(name);
+      cache.set(name, { def, at: Date.now() });
+      return def;
+    },
+  };
+})();
+
+// jobs.result is for a summary, not bulk data: executors already cap
+// bodies and output at 64 KB, and this caps whatever a code handler
+// returns. Postgres jsonb also refuses the \u0000 escape, which binary
+// script output can contain.
+const RESULT_LIMIT = 256 * 1024;
+function capResult(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch (err) {
+    return { unserializable: true, error: (err as Error).message };
+  }
+  if (json === undefined) return undefined;
+  json = json.replace(/(?<!\\)\\u0000/g, "");
+  if (json.length > RESULT_LIMIT) {
+    return { truncated: true, bytes: json.length, preview: json.slice(0, 4096) };
+  }
+  return JSON.parse(json);
 }
 
 function envInt(name: string, fallback: number, min: number): number {
