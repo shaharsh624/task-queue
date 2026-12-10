@@ -1,20 +1,109 @@
-import { useEffect, useState } from "react";
-import { api } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, ApiError, auth } from "./api";
+import { CallerContext, useCan } from "./auth";
 import { DeadLetterPanel } from "./components/DeadLetterPanel";
 import { EnqueueForm } from "./components/EnqueueForm";
 import { JobsTable } from "./components/JobsTable";
 import { JobTypesPanel } from "./components/JobTypesPanel";
+import { KeysPanel } from "./components/KeysPanel";
 import { MetricsStrip } from "./components/MetricsStrip";
 import { SchedulesPanel } from "./components/SchedulesPanel";
+import { SignIn } from "./components/SignIn";
 import { StatTiles } from "./components/StatTiles";
-import type { JobStatus } from "./types";
+import type { Caller, JobStatus } from "./types";
 import { usePolling } from "./usePolling";
 
 const PAGE_SIZE = 50;
 const POLL_MS = 2000;
 const METRICS_WINDOW_S = 300;
 
+// Phase 10: the dashboard needs an API key. App checks the stored key
+// (whoami), shows the sign-in screen without one, and drops back to it
+// whenever any request answers 401 (key revoked while you were looking).
+// An unreachable API is not a sign-out: the key is kept and the check
+// retried.
 export function App() {
+  const [caller, setCaller] = useState<Caller | null>(null);
+  const [checking, setChecking] = useState(auth.hasKey());
+  const [unreachable, setUnreachable] = useState<string | null>(null);
+  const [reason, setReason] = useState<string | null>(null);
+  // The 401 listener only signs out a signed-in session; a wrong key on
+  // the sign-in form is that form's own error.
+  const signedIn = useRef(false);
+  signedIn.current = caller !== null;
+
+  useEffect(() => {
+    if (!auth.hasKey()) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () =>
+      api.whoami(ctrl.signal).then(
+        (c) => {
+          setCaller(c);
+          setUnreachable(null);
+          setChecking(false);
+        },
+        (err) => {
+          if (ctrl.signal.aborted) return;
+          if (err instanceof ApiError && err.status === 401) {
+            auth.clearKey();
+            setReason("Your saved key was rejected (revoked, or wrong). Sign in again.");
+            setChecking(false);
+            return;
+          }
+          setUnreachable((err as Error).message);
+          timer = setTimeout(check, POLL_MS);
+        }
+      );
+    void check();
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = auth.onUnauthorized(() => {
+      if (!signedIn.current) return;
+      auth.clearKey();
+      setCaller(null);
+      setReason("The API rejected your key (revoked, or wrong). Sign in again.");
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  if (checking) {
+    return <div className="signin-wrap muted">{unreachable ? `${unreachable}. Retrying…` : "Checking your key…"}</div>;
+  }
+  if (!caller) {
+    return (
+      <SignIn
+        reason={reason}
+        onSignedIn={(c) => {
+          setReason(null);
+          setCaller(c);
+        }}
+      />
+    );
+  }
+  return (
+    <CallerContext.Provider value={caller}>
+      <Dashboard
+        caller={caller}
+        onSignOut={() => {
+          auth.clearKey();
+          setCaller(null);
+          setReason(null);
+        }}
+      />
+    </CallerContext.Provider>
+  );
+}
+
+function Dashboard({ caller, onSignOut }: { caller: Caller; onSignOut: () => void }) {
+  const can = useCan();
   const [status, setStatus] = useState<JobStatus | undefined>(undefined);
   const [offset, setOffset] = useState(0);
   const [live, setLive] = useState(true);
@@ -99,6 +188,12 @@ export function App() {
           <button className="btn btn-small" onClick={refresh}>
             Refresh
           </button>
+          <span className="whoami" title={`API key '${caller.name}'`}>
+            {caller.name} <span className="kind" data-role={caller.role}>{caller.role}</span>
+          </span>
+          <button className="btn btn-small" onClick={onSignOut}>
+            Sign out
+          </button>
         </div>
       </header>
 
@@ -149,14 +244,16 @@ export function App() {
         </section>
 
         <aside className="sidebar">
-          <EnqueueForm
-            types={data?.jobTypes ?? null}
-            preset={enqueuePreset}
-            onEnqueued={(text) => {
-              setNotice({ kind: "ok", text });
-              refresh();
-            }}
-          />
+          {can("operator") && (
+            <EnqueueForm
+              types={data?.jobTypes ?? null}
+              preset={enqueuePreset}
+              onEnqueued={(text) => {
+                setNotice({ kind: "ok", text });
+                refresh();
+              }}
+            />
+          )}
           <JobTypesPanel
             types={data?.jobTypes ?? null}
             onUse={(name) => setEnqueuePreset({ jobType: name, nonce: Date.now() })}
@@ -180,6 +277,7 @@ export function App() {
               refresh();
             }}
           />
+          {can("admin") && <KeysPanel now={now} onChanged={setNotice} />}
         </aside>
       </div>
 

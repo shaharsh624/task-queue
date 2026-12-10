@@ -1,4 +1,8 @@
 import type {
+  ApiKeyInfo,
+  ApiRole,
+  Caller,
+  CreatedApiKey,
   Job,
   JobEvent,
   JobPage,
@@ -26,18 +30,45 @@ export class ApiError extends Error {
   }
 }
 
+// The API key (Phase 10). Kept in localStorage so a reload doesn't sign
+// you out. The trade-off: script injected into this page could read it,
+// which is why the dashboard renders no HTML from the API (React escapes
+// everything) and the API sends nosniff and no-framing headers. A key
+// can be revoked from the Keys panel or `src/keys.ts revoke`.
+const KEY_STORAGE = "tq_api_key";
+let apiKey: string | null = localStorage.getItem(KEY_STORAGE);
+const unauthorizedListeners = new Set<() => void>();
+
+export const auth = {
+  hasKey: () => apiKey !== null,
+  setKey(key: string) {
+    apiKey = key.trim();
+    localStorage.setItem(KEY_STORAGE, apiKey);
+  },
+  clearKey() {
+    apiKey = null;
+    localStorage.removeItem(KEY_STORAGE);
+  },
+  // Called when any request comes back 401 (key revoked, or wrong).
+  onUnauthorized(fn: () => void) {
+    unauthorizedListeners.add(fn);
+    return () => unauthorizedListeners.delete(fn);
+  },
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`${BASE}${path}`, {
-      ...init,
-      headers: init?.body ? { "content-type": "application/json" } : undefined,
-    });
+    const headers: Record<string, string> = {};
+    if (init?.body) headers["content-type"] = "application/json";
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    res = await fetch(`${BASE}${path}`, { ...init, headers });
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err;
-    throw new ApiError(0, `API unreachable at ${BASE}`);
+    throw new ApiError(0, `API unreachable at ${BASE || window.location.origin}`);
   }
   const body = await res.json().catch(() => null);
+  if (res.status === 401) unauthorizedListeners.forEach((fn) => fn());
   if (!res.ok) throw new ApiError(res.status, body?.error ?? `HTTP ${res.status}`);
   return body as T;
 }
@@ -98,4 +129,15 @@ export const api = {
   deleteJobType: (name: string) => request<null>(`/api/job-types/${encodeURIComponent(name)}`, { method: "DELETE" }),
 
   children: (id: string, signal?: AbortSignal) => request<JobPage>(`/api/jobs/${id}/children?limit=20`, { signal }),
+
+  // ---- Phase 10 ----
+
+  whoami: (signal?: AbortSignal) => request<Caller>("/api/whoami", { signal }),
+
+  keys: (signal?: AbortSignal) => request<ApiKeyInfo[]>("/api/keys", { signal }),
+
+  createKey: (name: string, role: ApiRole) =>
+    request<CreatedApiKey>("/api/keys", { method: "POST", body: JSON.stringify({ name, role }) }),
+
+  revokeKey: (id: string) => request<ApiKeyInfo>(`/api/keys/${id}/revoke`, { method: "POST" }),
 };

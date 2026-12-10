@@ -96,6 +96,9 @@ export interface JobTypeDef {
   defaultMaxAttempts: number;
   timeoutMs: number;
   paused: boolean;
+  // Phase 10: retry policy. null = the global default (base 2s, cap 5 min).
+  retryBaseMs: number | null;
+  retryMaxMs: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -109,6 +112,8 @@ export interface NewJobTypeDef {
   defaultMaxAttempts?: number;
   timeoutMs?: number;
   paused?: boolean;
+  retryBaseMs?: number | null;
+  retryMaxMs?: number | null;
 }
 
 // `satisfies` above only proves every listed value is a real status;
@@ -195,4 +200,32 @@ export interface QueueMetrics {
 export interface ReplayFilter {
   jobType?: string; // only dead letters of this type; omitted = all types
   limit: number; // at most this many per call (oldest dead letters first)
+}
+
+// ---- API keys (Phase 10) ----
+
+// Each role includes everything the roles before it can do.
+export const API_ROLES = ["viewer", "operator", "admin"] as const;
+export type ApiRole = (typeof API_ROLES)[number];
+
+export function roleAtLeast(have: ApiRole, need: ApiRole): boolean {
+  return API_ROLES.indexOf(have) >= API_ROLES.indexOf(need);
+}
+
+// What the store keeps about a key. Never the key itself: only its hash.
+export interface ApiKey {
+  id: string;
+  name: string;
+  role: ApiRole;
+  keyPrefix: string;
+  createdAt: Date;
+  lastUsedAt: Date | null;
+  revokedAt: Date | null;
+}
+
+export interface NewApiKey {
+  name: string;
+  role: ApiRole;
+  keyHash: string; // sha256 hex of the plaintext key
+  keyPrefix: string;
 }

@@ -1,4 +1,5 @@
 import { Pool } from "pg";
+import { generateApiKey } from "../api/auth";
 import { JobEvent } from "../job/types";
 import { PostgresStore } from "../store/postgresStore";
 import {
@@ -67,8 +68,14 @@ async function chain(pool: Pool) {
   return { ...r, ok: r.bad_start === 0 && r.broken_links === 0 && r.stale_tail === 0 };
 }
 
+// Since Phase 10 the API needs a key: main() creates a temporary
+// operator key (replay needs operator) and deletes it at the end.
+let apiKey = "";
+const apiFetch = (url: string, init: RequestInit = {}) =>
+  fetch(url, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${apiKey}` } });
+
 async function scrape(): Promise<Map<string, number>> {
-  const text = await (await fetch(`${API}/metrics`)).text();
+  const text = await (await apiFetch(`${API}/metrics`)).text();
   const m = new Map<string, number>();
   for (const line of text.split("\n")) {
     if (!line || line.startsWith("#")) continue;
@@ -93,6 +100,9 @@ async function main() {
   const pool = new Pool({ connectionString: DB_URL, max: 20 });
   const store = new PostgresStore(pool);
   await requireEmptyQueue(pool);
+  const k = generateApiKey();
+  const testKey = await store.createApiKey({ name: `observability-${Date.now()}`, role: "operator", keyHash: k.keyHash, keyPrefix: k.keyPrefix });
+  apiKey = k.key;
   const tag = `obs-${Date.now()}`;
 
   // ---------------------------------------------------------------- A
@@ -297,12 +307,12 @@ async function main() {
   const lag0 = (await scrape()).get("taskqueue_oldest_ready_job_age_seconds");
   check("...and drops to 0 when the queue is empty", lag0 === 0, lag0);
 
-  const viaApi = await (await fetch(`${API}/api/jobs/${flaky.id}/events`)).json();
+  const viaApi = await (await apiFetch(`${API}/api/jobs/${flaky.id}/events`)).json();
   check("GET /api/jobs/:id/events returns the same history", Array.isArray(viaApi) && viaApi.length === 5 && viaApi[4].event === "succeeded");
-  check("...404 for an unknown job", (await fetch(`${API}/api/jobs/00000000-0000-4000-8000-000000000000/events`)).status === 404);
-  const mj: any = await (await fetch(`${API}/api/metrics?window=60`)).json();
+  check("...404 for an unknown job", (await apiFetch(`${API}/api/jobs/00000000-0000-4000-8000-000000000000/events`)).status === 404);
+  const mj: any = await (await apiFetch(`${API}/api/metrics?window=60`)).json();
   check("GET /api/metrics returns a snapshot for the requested window", mj?.window?.seconds === 60 && typeof mj?.oldestReadySeconds === "number", mj?.window);
-  check("...bad window -> 400", (await fetch(`${API}/api/metrics?window=abc`)).status === 400);
+  check("...bad window -> 400", (await apiFetch(`${API}/api/metrics?window=abc`)).status === 400);
 
   // ---------------------------------------------------------------- C
   console.log("part C: concurrent bulk replays never replay a job twice");
@@ -331,17 +341,24 @@ async function main() {
 
   // Through the API, with a limit: kill them again by hand (dead-letter
   // via the store's own path) and replay 50 of them.
-  for (let i = 0; i < 60; i++) await store.claim(W, 10_000); // only doomed jobs are pending now
+  // Only doomed jobs are pending now. Claim until 60 are held rather than
+  // calling claim() exactly 60 times: replay set run_at = now(), and if
+  // Docker's clock steps back (~3s, see CLAUDE.md) mid-loop, the rest
+  // aren't due for a moment and claim() returns null (seen: 36 of 60).
+  for (let held = 0, deadline = Date.now() + 10_000; held < 60 && Date.now() < deadline; ) {
+    if (await store.claim(W, 10_000)) held++;
+    else await sleep(100);
+  }
   const { rows: claimedNow } = await pool.query(`SELECT id FROM jobs WHERE job_type = $1 AND status = 'claimed'`, [doomedType]);
   for (const r of claimedNow) await store.fail(r.id, W, "still no handler", false);
-  const api = await fetch(`${API}/api/dead-letter/replay`, {
+  const api = await apiFetch(`${API}/api/dead-letter/replay`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jobType: doomedType, limit: 50 }),
   });
   const body: any = await api.json();
   check("POST /api/dead-letter/replay honours limit (60 dead, 50 replayed)", api.status === 200 && body.replayed === 50 && claimedNow.length === 60, { status: api.status, replayed: body?.replayed, dead: claimedNow.length });
-  const badLimit = await fetch(`${API}/api/dead-letter/replay`, {
+  const badLimit = await apiFetch(`${API}/api/dead-letter/replay`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ limit: 0 }),
@@ -358,6 +375,7 @@ async function main() {
   const final = await chain(pool);
   check(`history chain holds for the whole table at the end (${final.jobs} jobs)`, final.ok, final);
 
+  await pool.query(`DELETE FROM api_keys WHERE id = $1`, [testKey.id]);
   await pool.end();
   const failures = checker.failures;
   console.log(failures === 0 ? "\nPASS: Phase 7 observability verified." : `\nFAIL: ${failures} check(s) failed.`);

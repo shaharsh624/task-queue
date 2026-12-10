@@ -48,6 +48,9 @@ const MAILPIT = process.env.MAILPIT_URL ?? "http://localhost:8025";
 const SECRET = "s3cret-token";
 process.env.SCRIPTS_DIR = SCRIPTS_DIR; // for the in-process executor runs
 process.env.QUERIES_DIR = QUERIES_DIR;
+// The mock server is on 127.0.0.1, which the http destination policy
+// (Phase 10) refuses unless listed exactly. Inherited by the workers.
+process.env.HTTP_ALLOWED_HOSTS = "127.0.0.1";
 
 // ---- mock downstream HTTP service ----
 

@@ -1,4 +1,28 @@
-version: "3.9"
+# Two ways to use this file:
+#
+#   docker compose up -d
+#     Infrastructure only (Postgres + Mailpit), for running the API and
+#     workers from source with ts-node, as in development.
+#
+#   docker compose --profile app up -d --build
+#     The whole stack in containers: migrations, API + dashboard on
+#     http://localhost:8080, 2 workers, a reaper and a scheduler.
+#     Then create the first admin key:
+#       docker compose run --rm api node dist/keys.js create --name=me --role=admin
+
+x-app: &app
+  build: .
+  image: task-queue:local
+  profiles: ["app"]
+  # tini as PID 1: SIGTERM reaches node, and zombies (script jobs'
+  # children) are reaped.
+  init: true
+  restart: unless-stopped
+  environment: &app-env
+    DATABASE_URL: postgres://taskqueue:taskqueue@postgres:5432/taskqueue
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
 
 services:
   postgres:
@@ -29,6 +53,54 @@ services:
     ports:
       - "${MAILPIT_SMTP_PORT:-1025}:1025"
       - "${MAILPIT_UI_PORT:-8025}:8025"
+
+  # ---- the application (profile "app") ----
+
+  # Applies pending migrations once, then exits; everything else waits
+  # for it. Safe if two start at once (advisory lock).
+  migrate:
+    <<: *app
+    command: ["node", "dist/migrate.js"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: ["node", "dist/api/server.js"]
+    environment:
+      <<: *app-env
+      CORS_ORIGIN: ""
+      DASHBOARD_DIR: /app/frontend/dist
+      # Same destination policy as the workers, so a type the workers
+      # would refuse is refused when it's saved.
+      HTTP_ALLOWED_HOSTS: ${HTTP_ALLOWED_HOSTS:-}
+    ports:
+      - "${APP_PORT:-8080}:3001"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker.js"]
+    deploy:
+      replicas: 2
+    environment:
+      <<: *app-env
+      SMTP_URL: smtp://mailpit:1025
+      HTTP_ALLOWED_HOSTS: ${HTTP_ALLOWED_HOSTS:-}
+
+  reaper:
+    <<: *app
+    command: ["node", "dist/reaper.js"]
+
+  scheduler:
+    <<: *app
+    command: ["node", "dist/scheduler.js"]
 
 volumes:
   taskqueue-pgdata:

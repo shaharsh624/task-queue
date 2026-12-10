@@ -14,3 +14,17 @@ export class TerminalError extends Error {
     this.name = "TerminalError";
   }
 }
+
+// Retryable, with a minimum wait: "try again, but not before N ms". The
+// http executor throws it for a 429/503 carrying Retry-After; code
+// handlers can throw it for the same reason. fail() waits at least this
+// long (capped at 1 hour), or the normal backoff if that is longer.
+export class RetryAfterError extends Error {
+  constructor(
+    message: string,
+    public readonly retryAfterMs: number
+  ) {
+    super(message);
+    this.name = "RetryAfterError";
+  }
+}

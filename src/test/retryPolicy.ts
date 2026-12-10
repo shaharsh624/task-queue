@@ -41,7 +41,7 @@ const { check } = checker;
 const TEST_HANDLERS = ["./src/test/testHandlers.ts"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// Mirrors backoffWithJitter() in postgresStore.ts: base 2s * 2^attempts,
+// Mirrors retryDelay() in postgresStore.ts (no per-type policy): base 2s * 2^attempts,
 // plus up to 20% jitter. Duplicated on purpose: the test states the
 // policy independently instead of importing the code under test.
 const expectedBackoff = (attempt: number) => ({ min: 2000 * 2 ** attempt, max: 2000 * 2 ** attempt * 1.2 });

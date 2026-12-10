@@ -1,10 +1,12 @@
 import {
+  ApiKey,
   Job,
   JobEvent,
   JobPage,
   JobStats,
   JobTypeDef,
   ListJobsQuery,
+  NewApiKey,
   NewJob,
   NewJobTypeDef,
   QueueMetrics,
@@ -81,12 +83,16 @@ export interface Store {
 
   // Marks a job FAILED. Depending on retry budget and `retryable`,
   // either re-queues (with backoff) or moves to dead_letter.
+  // Backoff follows the job type's retry policy (Phase 10), and is at
+  // least opts.retryAfterMs (capped at 1 hour) when the downstream said
+  // when to come back.
   fail(
     jobId: string,
     workerId: string,
     errorMessage: string,
-    retryable: boolean
-  ): Promise<void>;
+    retryable: boolean,
+    opts?: FailOptions
+  ): Promise<FailOutcome>;
 
   // Sweeps CLAIMED jobs whose lease has expired: requeues them, or
   // dead-letters them if the expired run was their last permitted
@@ -204,5 +210,29 @@ export interface Store {
   // Direct children of a job (fanout), oldest first, at most `limit`,
   // plus the total count.
   listChildJobs(parentJobId: string, limit: number): Promise<JobPage>;
+
+  // ---- API keys (Phase 10) ----
+  // The store never sees a plaintext key, only its hash.
+
+  createApiKey(input: NewApiKey): Promise<ApiKey>;
+
+  // The live (not revoked) key with this hash, or null. Also records
+  // last_used_at, at most once a minute per key so polling dashboards
+  // don't turn every read into a write.
+  authenticateApiKey(keyHash: string): Promise<ApiKey | null>;
+
+  listApiKeys(): Promise<ApiKey[]>;
+
+  // Marks it revoked (the row stays, for the record). Returns null if no
+  // key has this id; revoking twice keeps the first revoked_at.
+  revokeApiKey(id: string): Promise<ApiKey | null>;
 }
+
+export interface FailOptions {
+  retryAfterMs?: number;
+}
+
+export type FailOutcome =
+  | { outcome: "retry"; delayMs: number }
+  | { outcome: "dead_letter" };
 

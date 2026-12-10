@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
+import { useCan } from "../auth";
 import type { QueueMetrics } from "../types";
 
 const REPLAY_LIMIT = 100;
@@ -16,6 +17,7 @@ export function DeadLetterPanel({
   onChanged: (msg: { kind: "ok" | "error"; text: string }) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
+  const can = useCan();
   if (!byType) return null;
   const total = byType.reduce((n, t) => n + t.count, 0);
 
@@ -38,7 +40,7 @@ export function DeadLetterPanel({
     <section className="card dlq">
       <div className="schedules-head">
         <h2>Dead letters</h2>
-        {total > 0 && (
+        {total > 0 && can("operator") && (
           <button className="btn btn-small" disabled={busy !== null} onClick={() => replay(undefined, total)}>
             Replay all
           </button>
@@ -52,9 +54,11 @@ export function DeadLetterPanel({
             <li key={t.jobType}>
               <span className="dlq-type">{t.jobType}</span>
               <span className="dlq-count">{t.count}</span>
-              <button className="btn btn-small" disabled={busy !== null} onClick={() => replay(t.jobType, t.count)}>
-                Replay
-              </button>
+              {can("operator") && (
+                <button className="btn btn-small" disabled={busy !== null} onClick={() => replay(t.jobType, t.count)}>
+                  Replay
+                </button>
+              )}
             </li>
           ))}
         </ul>

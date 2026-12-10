@@ -421,14 +421,14 @@ Rules that apply to every kind:
   handlers are seeded by migration 0011). A registered code handler always wins
   over a row of the same name.
 
-Safety model: the dashboard has no login, and anyone who can edit a job type
-can make workers send requests and email. So a type can never *supply code*: a
+Safety model (as of Phase 9; Phase 10 below adds API keys and a destination
+policy for `http`): anyone who can edit a job type can make workers send
+requests and email. So a type can never *supply code*: a
 script or query is chosen by file name from `scripts/` or `queries/` (bare
 names only, checked again on the worker, symlinks resolved), payload values are
 passed as arguments or bound parameters and never parsed as shell or SQL, and
 scripts don't inherit the worker's secrets or `DATABASE_URL`. Adding a script
-or query is a code change. Still: run this on a trusted network only, and don't
-expose the API.
+or query is a code change.
 
 Prove it (no other workers, empty queue, Mailpit running; ~70s):
 
@@ -457,3 +457,118 @@ Each guarantee was checked by breaking it on purpose and re-running the test:
 | fanout effect name made unique per run | children still 4 (the per-child keys hold); only the "one replayed" check notices |
 | ...and the per-child keys too | 8 children for one parent |
 | paused filter removed from `claim()` | the paused-type and held-key checks |
+
+## Phase 10: API keys, SSRF guard, Retry-After, deployment
+
+```powershell
+npx ts-node src/migrate.ts --baseline=0011   # once, on a database set up by hand (marks 0001-0011 as applied)
+npx ts-node src/migrate.ts                   # applies 0012 (and any later migration)
+npx ts-node src/keys.ts create --name=me --role=admin
+```
+
+`create` prints the key once (`tq_...`); only its SHA-256 is stored. Every
+route except `/api/health` now needs `Authorization: Bearer <key>`, including
+`/metrics` (Prometheus supports bearer tokens). The dashboard asks for the key
+on first load and keeps it in the browser's local storage.
+
+| Role | Can |
+|---|---|
+| `viewer` | read everything: jobs, history, metrics, job types, schedules |
+| `operator` | + enqueue, cancel, retry, replay dead letters, pause/resume types and schedules |
+| `admin` | + create/edit/delete job types and schedules, manage API keys |
+
+Editing a job type is admin-only because it decides what the workers send and
+run. Keys are managed in the dashboard's *API keys* panel (admins), with
+`src/keys.ts list|revoke`, or `GET/POST /api/keys` and
+`POST /api/keys/:id/revoke`. Revoking takes effect on the next request (no
+cache), and the dashboard drops back to the sign-in screen. Every state-changing
+request is logged with the key that made it (`audit: alice (admin) PUT ...`).
+
+```powershell
+$h = @{ Authorization = "Bearer $env:TQ_KEY" }
+Invoke-RestMethod http://localhost:3001/api/whoami -Headers $h
+Invoke-RestMethod -Method Post http://localhost:3001/api/jobs -Headers $h -ContentType application/json -Body '{"jobType":"example.job"}'
+```
+
+(The API examples in earlier sections need the same `-Headers $h` now.)
+
+**Where `http` job types may connect.** Anyone who can edit a type, or put a
+URL in a templated payload, could otherwise aim the worker at what only the
+worker can reach: the cloud metadata service (`169.254.169.254`, which hands out
+credentials), Postgres, Mailpit's API (every captured email), localhost admin
+ports. So by default the worker refuses private, loopback, link-local and other
+non-public addresses, in every spelling (`2130706433`, `0x7f.1`,
+`[::ffff:127.0.0.1]`, NAT64), and:
+
+- `HTTP_ALLOWED_HOSTS=api.example.com,*.hooks.example.com` restricts requests to
+  those hosts (unset = any public host).
+- A private address is allowed only if its host is listed **exactly**
+  (`HTTP_ALLOWED_HOSTS=127.0.0.1,billing.internal`). A wildcard never unlocks one.
+- The check runs on the address the socket actually connects to (a resolver
+  installed on the connection), so a name that resolves to `127.0.0.1`, or that
+  changes its answer between check and connect (DNS rebinding), is refused.
+- Redirects are followed by hand (max 5), each hop checked again. A hop to
+  another origin drops the headers from the type's config (except `Content-Type`,
+  `Accept` and the idempotency key), so a secret meant for the first host doesn't
+  travel. `followRedirects: false` turns this off.
+- A literal destination is refused when the type is saved, too (400); a
+  templated host is checked when the job runs.
+
+**Retry-After and per-type retry policy.** A 429 or 503 with `Retry-After`
+(seconds or an HTTP date) is retried no sooner than that (capped at 1 hour);
+code handlers can throw `RetryAfterError` for the same effect. A type can set
+`retryBaseMs` and `retryMaxMs`: retry N waits `base x 2^N`, capped, plus up to
+20% jitter (defaults 2s and 5 min). A Retry-After never buys an extra attempt.
+
+**Deployment.** One image runs every process; the API also serves the built
+dashboard, so it's one origin and no CORS:
+
+```powershell
+docker compose --profile app up -d --build                # migrate, API + dashboard on :8080, 2 workers, reaper, scheduler
+docker compose run --rm api node dist/keys.js create --name=me --role=admin
+```
+
+`docker compose up -d` without the profile still starts only Postgres and
+Mailpit, for running from source. Migrations run once in their own container
+(`src/migrate.ts`: each file in a transaction with its bookkeeping row, an
+advisory lock against concurrent runs) before anything else starts.
+
+Prove it:
+
+```powershell
+npx ts-node src/test/auth.ts        # in-process API, any time
+npx ts-node src/test/hardening.ts   # no other workers, empty queue; ~40s
+```
+
+`auth.ts` (19 checks) reads the app's real route table and requires it to equal
+the test's list of routes and roles, so an endpoint added without deciding who
+may call it fails the test. Then it calls every route as 7 callers (no key,
+malformed, unknown, revoked admin, viewer, operator, admin): 182 cells, each
+401, 403 or past auth as specified. Plus: only hashes in the database, the key
+shown once, revocation immediate, no key via query string or Basic auth, the
+dashboard public but the API behind it not, security headers, CORS.
+
+`hardening.ts` (43 checks): 34 addresses classified, 11 spellings of loopback
+refused, allowlist and wildcard rules, save-time refusal; then real requests:
+this machine's hostname and `127.0.0.1.nip.io` (public names, private answers)
+refused at connect time with no request reaching the server, every kind of
+redirect hop, the secret header staying with the first host, redirect loops,
+Retry-After parsing; `fail()` with per-type base/cap and Retry-After; and through
+a real worker, a 429 with `Retry-After: 8` rescheduled exactly 8000 ms out.
+In the compose stack, `http://mailpit:8025/api/v1/messages`,
+`http://postgres:5432/` and the metadata URL all dead-letter on the first attempt.
+
+Each guard was checked by breaking it on purpose and re-running the test:
+
+| Mutation | Caught by |
+|---|---|
+| `requireRole` lets every key through | the matrix (a viewer's `POST /api/jobs` gets 400 instead of 403) |
+| authentication mounted on `/api` only | the matrix and the dashboard check: anonymous `GET /metrics` reaches the route |
+| revoked keys still authenticate | the matrix, the revoke-via-API check, and `last_used_at` moving on a revoked key |
+| no resolver on the connection (check URL text only) | `127.0.0.1.nip.io` reaches the mock server; this machine's hostname is no longer refused |
+| redirect hops not re-checked | the redirect to `169.254.169.254` (an IP literal: no DNS, so only the hop check stops it). A redirect to `localhost` is still refused by the resolver layer: two independent layers |
+| headers kept across origins | the cross-origin check: the secret `Authorization` arrives at the second host |
+| IPv4-in-IPv6 judged as IPv6 | the classification check (`64:ff9b::7f00:1`, `::127.0.0.1` pass as public) |
+| a wildcard unlocks private addresses | the wildcard checks (`*.localhost`, `*.nip.io`) |
+| `fail()` ignores Retry-After | the floor and cap checks, and the worker run (4.3s instead of 8s) |
+| `fail()` ignores the per-type policy | the base and cap checks (4.5s instead of 200ms) |

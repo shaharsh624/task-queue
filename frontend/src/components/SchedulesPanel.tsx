@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api } from "../api";
+import { useCan } from "../auth";
 import { relative } from "../format";
 import type { Schedule } from "../types";
 
@@ -22,6 +23,7 @@ export function SchedulesPanel({
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const can = useCan();
 
   async function act(name: string, fn: () => Promise<unknown>, okText: string) {
     setBusy(name);
@@ -39,9 +41,11 @@ export function SchedulesPanel({
     <section className="card schedules">
       <div className="schedules-head">
         <h2>Schedules</h2>
-        <button className="btn btn-small" onClick={() => setShowForm((v) => !v)}>
-          {showForm ? "Close" : "New"}
-        </button>
+        {can("admin") && (
+          <button className="btn btn-small" onClick={() => setShowForm((v) => !v)}>
+            {showForm ? "Close" : "New"}
+          </button>
+        )}
       </div>
 
       {showForm && (
@@ -84,6 +88,7 @@ export function SchedulesPanel({
                 </span>
               </div>
               <div className="schedule-actions">
+                {can("operator") && (
                 <button
                   className="btn btn-small"
                   disabled={busy === s.name}
@@ -93,6 +98,8 @@ export function SchedulesPanel({
                 >
                   {s.enabled ? "Pause" : "Resume"}
                 </button>
+                )}
+                {can("admin") && (
                 <button
                   className="btn btn-small btn-danger"
                   disabled={busy === s.name}
@@ -104,6 +111,7 @@ export function SchedulesPanel({
                 >
                   Delete
                 </button>
+                )}
               </div>
             </li>
           ))}

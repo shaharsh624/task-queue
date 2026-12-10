@@ -1,5 +1,6 @@
 import { Pool, PoolClient } from "pg";
 import {
+  ApiKey,
   JOB_STATUSES,
   Job,
   JobEvent,
@@ -9,6 +10,7 @@ import {
   JobStatus,
   JobTypeDef,
   ListJobsQuery,
+  NewApiKey,
   NewJob,
   NewJobTypeDef,
   QueueMetrics,
@@ -17,7 +19,7 @@ import {
 } from "../job/types";
 import { nextFireTime, validateSchedule } from "../schedule/cron";
 import { FiredSlot, NewSchedule, Schedule } from "../schedule/types";
-import { EffectOutcome, EffectTx, LeaseLostError, Store, SweepResult } from "./store";
+import { EffectOutcome, EffectTx, FailOptions, FailOutcome, LeaseLostError, Store, SweepResult } from "./store";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 
@@ -216,17 +218,22 @@ export class PostgresStore implements Store {
     jobId: string,
     workerId: string,
     errorMessage: string,
-    retryable: boolean
-  ): Promise<void> {
+    retryable: boolean,
+    opts: FailOptions = {}
+  ): Promise<FailOutcome> {
     const client = await this.pool.connect();
 
     try {
       await client.query("BEGIN");
 
+      // The type's retry policy comes along with the row (LEFT JOIN: a
+      // job whose type has no row uses the global default). FOR UPDATE
+      // OF j locks the job only, not the type.
       const selectResult = await client.query(
-        `SELECT attempts, max_attempts FROM jobs
-         WHERE id = $1 AND claimed_by = $2 AND status = 'claimed'
-         FOR UPDATE`,
+        `SELECT j.attempts, j.max_attempts, t.retry_base_ms, t.retry_max_ms
+         FROM jobs j LEFT JOIN job_types t ON t.name = j.job_type
+         WHERE j.id = $1 AND j.claimed_by = $2 AND j.status = 'claimed'
+         FOR UPDATE OF j`,
         [jobId, workerId]
       );
 
@@ -234,9 +241,10 @@ export class PostgresStore implements Store {
         throw new LeaseLostError(jobId, workerId, "fail");
       }
 
-      const { attempts, max_attempts: maxAttempts } = selectResult.rows[0];
+      const { attempts, max_attempts: maxAttempts, retry_base_ms, retry_max_ms } = selectResult.rows[0];
       const shouldDeadLetter = !retryable || attempts >= maxAttempts;
 
+      let outcome: FailOutcome;
       if (shouldDeadLetter) {
         await client.query(
           `UPDATE jobs
@@ -244,8 +252,9 @@ export class PostgresStore implements Store {
            WHERE id = $2`,
           [errorMessage, jobId]
         );
+        outcome = { outcome: "dead_letter" };
       } else {
-        const backoffMs = backoffWithJitter(attempts);
+        const delayMs = retryDelay(attempts, retry_base_ms, retry_max_ms, opts.retryAfterMs);
         await client.query(
           `UPDATE jobs
            SET status = 'pending',
@@ -256,11 +265,13 @@ export class PostgresStore implements Store {
                last_error = $2,
                updated_at = now()
            WHERE id = $3`,
-          [backoffMs, errorMessage, jobId]
+          [delayMs, errorMessage, jobId]
         );
+        outcome = { outcome: "retry", delayMs };
       }
 
       await client.query("COMMIT");
+      return outcome;
     } catch (err) {
       await client.query("ROLLBACK");
       throw err;
@@ -710,8 +721,9 @@ export class PostgresStore implements Store {
 
   async upsertJobType(input: NewJobTypeDef): Promise<JobTypeDef> {
     const { rows } = await this.pool.query(
-      `INSERT INTO job_types (name, kind, config, description, default_priority, default_max_attempts, timeout_ms, paused)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO job_types (name, kind, config, description, default_priority, default_max_attempts, timeout_ms, paused,
+                              retry_base_ms, retry_max_ms)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (name) DO UPDATE SET
          kind = EXCLUDED.kind,
          config = EXCLUDED.config,
@@ -720,6 +732,8 @@ export class PostgresStore implements Store {
          default_max_attempts = EXCLUDED.default_max_attempts,
          timeout_ms = EXCLUDED.timeout_ms,
          paused = EXCLUDED.paused,
+         retry_base_ms = EXCLUDED.retry_base_ms,
+         retry_max_ms = EXCLUDED.retry_max_ms,
          updated_at = now()
        RETURNING *`,
       [
@@ -731,6 +745,8 @@ export class PostgresStore implements Store {
         input.defaultMaxAttempts ?? DEFAULT_MAX_ATTEMPTS,
         input.timeoutMs ?? 30_000,
         input.paused ?? false,
+        input.retryBaseMs ?? null,
+        input.retryMaxMs ?? null,
       ]
     );
     return rowToJobType(rows[0]);
@@ -747,6 +763,51 @@ export class PostgresStore implements Store {
   async deleteJobType(name: string): Promise<boolean> {
     const result = await this.pool.query(`DELETE FROM job_types WHERE name = $1`, [name]);
     return (result.rowCount ?? 0) > 0;
+  }
+
+  // ---- API keys (Phase 10) ----
+
+  async createApiKey(input: NewApiKey): Promise<ApiKey> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO api_keys (name, role, key_hash, key_prefix) VALUES ($1, $2, $3, $4) RETURNING *`,
+      [input.name, input.role, input.keyHash, input.keyPrefix]
+    );
+    return rowToApiKey(rows[0]);
+  }
+
+  // One round trip: the lookup, plus (in the same statement, via a
+  // data-modifying CTE, which always runs) a last_used_at bump when the
+  // previous one is over a minute old. The outer SELECT reads the
+  // snapshot from before the bump; last_used_at may lag by up to a
+  // minute, which is all it promises.
+  async authenticateApiKey(keyHash: string): Promise<ApiKey | null> {
+    const { rows } = await this.pool.query(
+      `WITH k AS (
+         SELECT * FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL
+       ), touched AS (
+         UPDATE api_keys SET last_used_at = now()
+         WHERE id IN (SELECT id FROM k WHERE last_used_at IS NULL OR last_used_at < now() - interval '1 minute')
+         RETURNING id
+       )
+       SELECT * FROM k`,
+      [keyHash]
+    );
+    return rows.length === 0 ? null : rowToApiKey(rows[0]);
+  }
+
+  async listApiKeys(): Promise<ApiKey[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM api_keys ORDER BY revoked_at IS NOT NULL, created_at DESC`
+    );
+    return rows.map(rowToApiKey);
+  }
+
+  async revokeApiKey(id: string): Promise<ApiKey | null> {
+    const { rows } = await this.pool.query(
+      `UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 RETURNING *`,
+      [id]
+    );
+    return rows.length === 0 ? null : rowToApiKey(rows[0]);
   }
 
   async listChildJobs(parentJobId: string, limit: number): Promise<JobPage> {
@@ -902,8 +963,23 @@ function rowToJobType(row: any): JobTypeDef {
     defaultMaxAttempts: row.default_max_attempts,
     timeoutMs: row.timeout_ms,
     paused: row.paused,
+    retryBaseMs: row.retry_base_ms ?? null,
+    retryMaxMs: row.retry_max_ms ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+// key_hash is deliberately not mapped: nothing above the store needs it.
+function rowToApiKey(row: any): ApiKey {
+  return {
+    id: row.id,
+    name: row.name,
+    role: row.role,
+    keyPrefix: row.key_prefix,
+    createdAt: row.created_at,
+    lastUsedAt: row.last_used_at,
+    revokedAt: row.revoked_at,
   };
 }
 
@@ -959,14 +1035,27 @@ function isPartitionClaimConflict(err: unknown): boolean {
   return e?.code === "23505" && e.constraint === "uq_jobs_one_claimed_per_partition";
 }
 
-// Exponential backoff: base * 2^attempts, plus random jitter to avoid a
-// thundering herd of retries all firing at the same instant.
-function backoffWithJitter(attempts: number): number {
-  const baseMs = 2000;
-  let backoffMs = baseMs * Math.pow(2, attempts); // 2s, 4s, 8s, 16s...
-  const capMs = 5 * 60 * 1000;
-  if (backoffMs > capMs) backoffMs = capMs;
+// Exponential backoff: base * 2^attempts, capped, plus up to 20% random
+// jitter so a burst of failures doesn't retry at the same instant.
+// Defaults (no per-type policy): base 2s, cap 5 min, so the first retry
+// waits 4-4.8s.
+export const DEFAULT_RETRY_BASE_MS = 2000;
+export const DEFAULT_RETRY_MAX_MS = 5 * 60 * 1000;
+// A downstream's Retry-After is honored up to this, even past the type's
+// cap (the server knows when it will accept the request), but a hostile
+// or buggy "Retry-After: 99999999" can't park a job for years.
+export const RETRY_AFTER_CAP_MS = 60 * 60 * 1000;
 
-  const jitter = backoffMs * 0.2 * Math.random();
-  return backoffMs + jitter;
+function retryDelay(
+  attempts: number,
+  baseMs: number | null,
+  maxMs: number | null,
+  retryAfterMs: number | undefined
+): number {
+  const base = baseMs ?? DEFAULT_RETRY_BASE_MS;
+  const cap = Math.max(maxMs ?? DEFAULT_RETRY_MAX_MS, base);
+  const backoff = Math.min(base * Math.pow(2, attempts), cap);
+  const withJitter = backoff + backoff * 0.2 * Math.random();
+  if (retryAfterMs === undefined || !(retryAfterMs > 0)) return withJitter;
+  return Math.max(withJitter, Math.min(retryAfterMs, RETRY_AFTER_CAP_MS));
 }

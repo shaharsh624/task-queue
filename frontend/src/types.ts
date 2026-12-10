@@ -54,6 +54,8 @@ export interface JobType {
   defaultMaxAttempts: number;
   timeoutMs: number;
   paused: boolean;
+  retryBaseMs: number | null;
+  retryMaxMs: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -66,6 +68,8 @@ export interface JobTypeInput {
   defaultMaxAttempts?: number;
   timeoutMs?: number;
   paused?: boolean;
+  retryBaseMs?: number | null;
+  retryMaxMs?: number | null;
 }
 
 export interface JobTypeCatalog {
@@ -155,4 +159,29 @@ export interface QueueMetrics {
     runMs: { p50: number | null; p95: number | null; p99: number | null; count: number; sum: number };
   };
   deadLetterByType: { jobType: string; count: number }[];
+}
+
+// ---- Phase 10: API keys ----
+
+export const API_ROLES = ["viewer", "operator", "admin"] as const;
+export type ApiRole = (typeof API_ROLES)[number];
+
+export interface Caller {
+  keyId: string;
+  name: string;
+  role: ApiRole;
+}
+
+export interface ApiKeyInfo {
+  id: string;
+  name: string;
+  role: ApiRole;
+  keyPrefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface CreatedApiKey extends ApiKeyInfo {
+  key: string; // shown once
 }

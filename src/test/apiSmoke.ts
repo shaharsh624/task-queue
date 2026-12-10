@@ -1,4 +1,5 @@
 import { Pool } from "pg";
+import { generateApiKey } from "../api/auth";
 import { PostgresStore } from "../store/postgresStore";
 
 // End-to-end check of the Phase 2.5 HTTP API against a running server
@@ -7,6 +8,11 @@ import { PostgresStore } from "../store/postgresStore";
 //
 // Run with NO workers running: the dead-letter check claims its own job
 // directly through the store, and a live worker could grab it first.
+//
+// Since Phase 10 the API needs a key: the test makes itself a temporary
+// admin key through the store and deletes it at the end. The full
+// route/role matrix is src/test/auth.ts; this only checks the basics
+// against the real server.
 //
 // Usage:
 //   npx ts-node src/api/server.ts            (terminal 1)
@@ -26,10 +32,15 @@ function check(name: string, cond: boolean, detail?: unknown) {
   }
 }
 
+let authHeader: Record<string, string> = {};
+
 async function call(method: string, path: string, body?: unknown, rawBody?: string) {
   const res = await fetch(`${API}${path}`, {
     method,
-    headers: body !== undefined || rawBody !== undefined ? { "content-type": "application/json" } : {},
+    headers: {
+      ...authHeader,
+      ...(body !== undefined || rawBody !== undefined ? { "content-type": "application/json" } : {}),
+    },
     body: rawBody ?? (body !== undefined ? JSON.stringify(body) : undefined),
   });
   const json: any = await res.json().catch(() => null);
@@ -41,8 +52,16 @@ async function main() {
   const store = new PostgresStore(pool);
   const tag = `smoke-${Date.now()}`;
 
+  console.log("auth (Phase 10)");
+  check("health is 200 without a key", (await call("GET", "/api/health")).status === 200);
+  check("stats without a key -> 401", (await call("GET", "/api/stats")).status === 401);
+  const k = generateApiKey();
+  const testKey = await store.createApiKey({ name: `${tag}-admin`, role: "admin", keyHash: k.keyHash, keyPrefix: k.keyPrefix });
+  authHeader = { authorization: `Bearer ${k.key}` };
+  const me = await call("GET", "/api/whoami");
+  check("whoami with the test key -> admin", me.status === 200 && me.json?.role === "admin", me.json);
+
   console.log("basics");
-  check("health is 200", (await call("GET", "/api/health")).status === 200);
   const stats = await call("GET", "/api/stats");
   check(
     "stats has a numeric count for every status, including cancelled",
@@ -249,10 +268,26 @@ async function main() {
   check("...then enqueueing it -> 400", (await call("POST", "/api/jobs", { jobType: typeName })).status === 400);
   check("DELETE again -> 404", (await call("DELETE", `/api/job-types/${typeName}`)).status === 404);
 
+  console.log("hardening (Phase 10)");
+  const meta = await call("PUT", `/api/job-types/${tag}.meta`, { kind: "http", config: { url: "http://169.254.169.254/latest/meta-data/", method: "GET" } });
+  check("an http type aimed at the metadata service -> 400 at save time", meta.status === 400 && /url refused/.test(meta.json?.error), meta.json);
+  const retryType = await call("PUT", `/api/job-types/${tag}.retry`, { kind: "code", retryBaseMs: 250, retryMaxMs: 10_000 });
+  check(
+    "retryBaseMs / retryMaxMs round-trip",
+    retryType.status === 200 && retryType.json?.retryBaseMs === 250 && retryType.json.retryMaxMs === 10_000,
+    retryType.json
+  );
+  const noRetry = await call("PUT", `/api/job-types/${tag}.retry`, { kind: "code" });
+  check("omitting them resets to the default (null)", noRetry.json?.retryBaseMs === null && noRetry.json.retryMaxMs === null, noRetry.json);
+  const inverted = await call("PUT", `/api/job-types/${tag}.retry`, { kind: "code", retryBaseMs: 5000, retryMaxMs: 1000 });
+  check("retryMaxMs < retryBaseMs -> 400", inverted.status === 400, inverted.json);
+  await call("DELETE", `/api/job-types/${tag}.retry`);
+
   for (const t of ["basic", "idem", "part", "race", "delayed", "dlq"]) {
     await call("DELETE", `/api/job-types/${tag}.${t}`);
   }
 
+  await pool.query(`DELETE FROM api_keys WHERE id = $1`, [testKey.id]);
   await pool.end();
   console.log(failures === 0 ? "\n✅ PASS — all API checks passed." : `\n❌ FAIL — ${failures} check(s) failed.`);
   process.exit(failures === 0 ? 0 : 1);

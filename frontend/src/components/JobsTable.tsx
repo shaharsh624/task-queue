@@ -1,4 +1,5 @@
 import { Fragment, useState } from "react";
+import { useCan } from "../auth";
 import { STATUS_LABEL, relative, shortId } from "../format";
 import type { Job } from "../types";
 import { JobHistory } from "./JobHistory";
@@ -17,6 +18,7 @@ export function JobsTable({
   onRetry: (id: string) => void;
 }) {
   const [expanded, setExpanded] = useState<string | null>(null);
+  const canAct = useCan()("operator");
 
   if (jobs.length === 0) {
     return <div className="empty">No jobs match this filter.</div>;
@@ -70,12 +72,12 @@ export function JobsTable({
                   <td title={job.runAt}>{relative(job.runAt, now)}</td>
                   <td title={job.createdAt}>{relative(job.createdAt, now)}</td>
                   <td className="actions-col" onClick={(e) => e.stopPropagation()}>
-                    {job.status === "pending" && (
+                    {canAct && job.status === "pending" && (
                       <button className="btn btn-small" disabled={busy} onClick={() => onCancel(job.id)}>
                         Cancel
                       </button>
                     )}
-                    {job.status === "dead_letter" && (
+                    {canAct && job.status === "dead_letter" && (
                       <button className="btn btn-small btn-primary" disabled={busy} onClick={() => onRetry(job.id)}>
                         Retry
                       </button>

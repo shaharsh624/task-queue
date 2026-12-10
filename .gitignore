@@ -60,7 +60,7 @@ yarn-error.log
 tests/baselines/reference/dt
 .failed-tests
 TEST-results.xml
-package-lock.json
+# package-lock.json is committed (Phase 10): Docker builds use npm ci for reproducible installs.
 .eslintcache
 *v8.log
 /lib/

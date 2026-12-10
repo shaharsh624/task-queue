@@ -1,8 +1,12 @@
 import cors from "cors";
 import express, { NextFunction, Request, RequestHandler, Response } from "express";
+import fs from "fs";
+import path from "path";
 import { listCatalog } from "../executors/catalog";
 import { ConfigError, validateConfig } from "../executors/validate";
 import {
+  API_ROLES,
+  ApiRole,
   JOB_STATUSES,
   JOB_TYPE_KINDS,
   JobStatus,
@@ -14,6 +18,7 @@ import {
 import { InvalidScheduleError } from "../schedule/cron";
 import { NewSchedule } from "../schedule/types";
 import { Store } from "../store/store";
+import { authenticate, callerOf, generateApiKey, requireRole } from "./auth";
 import { renderPrometheus } from "./prometheus";
 
 // Thin HTTP layer over Store. The rule for this file: parse and
@@ -45,24 +50,100 @@ import { renderPrometheus } from "./prometheus";
 //   PATCH  /api/job-types/:name    { paused }
 //   DELETE /api/job-types/:name
 //
+//   GET  /api/whoami               the calling key's name and role
+//   GET  /api/keys                 API keys (never the keys themselves)
+//   POST /api/keys                 { name, role } -> the new key, shown once
+//   POST /api/keys/:id/revoke
+//
 // POST /api/jobs and PUT /api/schedules only accept job types that exist
 // in job_types (Phase 9).
+//
+// Auth (Phase 10): everything except /api/health needs an API key
+// (src/api/auth.ts). authenticate() is mounted ONCE in front of /api and
+// /metrics, so a new route can't forget it; each route then names the
+// least role it needs with requireRole(). viewer reads, operator runs
+// and stops things, admin changes what runs (job types, schedules, keys).
+// The route/role table is pinned by src/test/auth.ts: a route missing
+// from that table fails the test.
 
 export interface AppOptions {
-  corsOrigin: string | string[];
+  // Origins allowed to call the API from a browser. Empty = no CORS at
+  // all (same-origin deployment: the API serves the dashboard).
+  corsOrigin: string[];
+  // Built dashboard (frontend/dist) to serve at /, if any.
+  dashboardDir?: string;
 }
 
 export function createApp(store: Store, opts: AppOptions) {
   const app = express();
-  app.use(cors({ origin: opts.corsOrigin }));
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
+  if (opts.corsOrigin.length > 0) app.use(cors({ origin: opts.corsOrigin }));
   app.use(express.json({ limit: "256kb" }));
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
 
+  // The dashboard's files are public (they hold no data and no secrets);
+  // everything they fetch needs a key.
+  if (opts.dashboardDir) serveDashboard(app, opts.dashboardDir);
+
+  app.use(["/api", "/metrics"], authenticate(store), auditLog);
+
+  app.get(
+    "/api/whoami",
+    requireRole("viewer"),
+    (_req, res) => {
+      res.json(callerOf(res));
+    }
+  );
+
+  // ---- API keys (admin) ----
+
+  app.get(
+    "/api/keys",
+    requireRole("admin"),
+    asyncHandler(async (_req, res) => {
+      res.json(await store.listApiKeys());
+    })
+  );
+
+  // The plaintext key is in this response and nowhere else, ever.
+  app.post(
+    "/api/keys",
+    requireRole("admin"),
+    asyncHandler(async (req, res) => {
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof b.name !== "string" || b.name.trim() === "" || b.name.length > 100) {
+        throw new HttpError(400, "name is required (1-100 chars)");
+      }
+      if (typeof b.role !== "string" || !(API_ROLES as readonly string[]).includes(b.role)) {
+        throw new HttpError(400, `role must be one of: ${API_ROLES.join(", ")}`);
+      }
+      const { key, keyHash, keyPrefix } = generateApiKey();
+      const created = await store.createApiKey({ name: b.name.trim(), role: b.role as ApiRole, keyHash, keyPrefix });
+      res.status(201).json({ ...created, key });
+    })
+  );
+
+  // Revoking the key you're using would lock you out mid-session (and
+  // possibly lock out the last admin); use another admin key for that.
+  app.post(
+    "/api/keys/:id/revoke",
+    requireRole("admin"),
+    asyncHandler(async (req, res) => {
+      const id = parseJobId(req.params.id, "id");
+      if (id === callerOf(res).keyId) throw new HttpError(409, "this is the key you're using; revoke it with another admin key");
+      const key = await store.revokeApiKey(id);
+      if (!key) throw new HttpError(404, "key not found");
+      res.json(key);
+    })
+  );
+
   app.get(
     "/api/stats",
+    requireRole("viewer"),
     asyncHandler(async (_req, res) => {
       res.json(await store.getStats());
     })
@@ -70,6 +151,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.get(
     "/api/jobs",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       const status = parseStatus(req.query.status);
       const limit = parseIntInRange(req.query.limit, "limit", 1, 200, 50);
@@ -81,6 +163,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.get(
     "/api/jobs/:id",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       const job = await store.getById(parseJobId(req.params.id));
       if (!job) throw new HttpError(404, "job not found");
@@ -93,6 +176,7 @@ export function createApp(store: Store, opts: AppOptions) {
   // the job doesn't exist. One store call, no separate existence check.
   app.get(
     "/api/jobs/:id/events",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       const events = await store.getJobEvents(parseJobId(req.params.id));
       if (events.length === 0) throw new HttpError(404, "job not found");
@@ -102,6 +186,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.get(
     "/api/metrics",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       res.json(await store.getMetrics(parseWindow(req.query.window)));
     })
@@ -109,6 +194,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.post(
     "/api/dead-letter/replay",
+    requireRole("operator"),
     asyncHandler(async (req, res) => {
       const b = (req.body ?? {}) as Record<string, unknown>;
       if (typeof b !== "object" || Array.isArray(b)) throw new HttpError(400, "body must be a JSON object");
@@ -126,6 +212,7 @@ export function createApp(store: Store, opts: AppOptions) {
   // Outside /api on purpose: /metrics is the conventional scrape path.
   app.get(
     "/metrics",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       const text = renderPrometheus(await store.getMetrics(parseWindow(req.query.window)));
       res.type("text/plain; version=0.0.4; charset=utf-8").send(text);
@@ -134,6 +221,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.post(
     "/api/jobs",
+    requireRole("operator"),
     asyncHandler(async (req, res) => {
       const newJob = parseNewJob(req.body);
       await requireJobType(store, newJob.jobType);
@@ -144,6 +232,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.get(
     "/api/jobs/:id/children",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       const limit = parseIntInRange(req.query.limit, "limit", 1, 200, 50);
       res.json(await store.listChildJobs(parseJobId(req.params.id), limit));
@@ -154,6 +243,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.get(
     "/api/job-types",
+    requireRole("viewer"),
     asyncHandler(async (_req, res) => {
       res.json(await store.listJobTypes());
     })
@@ -162,12 +252,13 @@ export function createApp(store: Store, opts: AppOptions) {
   // What a type can reference (scripts, saved queries) and which kinds
   // exist, for the dashboard's form. Declared before /:name so "catalog"
   // isn't read as a type name.
-  app.get("/api/job-types-catalog", (_req, res) => {
+  app.get("/api/job-types-catalog",requireRole("viewer"), (_req, res) => {
     res.json(listCatalog());
   });
 
   app.get(
     "/api/job-types/:name",
+    requireRole("viewer"),
     asyncHandler(async (req, res) => {
       const def = await store.getJobType(parseTypeName(req.params.name));
       if (!def) throw new HttpError(404, "job type not found");
@@ -181,6 +272,7 @@ export function createApp(store: Store, opts: AppOptions) {
   // it's saved instead of dead-lettering jobs later.
   app.put(
     "/api/job-types/:name",
+    requireRole("admin"),
     asyncHandler(async (req, res) => {
       res.json(await store.upsertJobType(parseJobTypeDef(parseTypeName(req.params.name), req.body)));
     })
@@ -188,6 +280,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.patch(
     "/api/job-types/:name",
+    requireRole("operator"),
     asyncHandler(async (req, res) => {
       const paused = (req.body as { paused?: unknown } | undefined)?.paused;
       if (typeof paused !== "boolean") throw new HttpError(400, "body must be { paused: boolean }");
@@ -199,6 +292,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.delete(
     "/api/job-types/:name",
+    requireRole("admin"),
     asyncHandler(async (req, res) => {
       const deleted = await store.deleteJobType(parseTypeName(req.params.name));
       if (!deleted) throw new HttpError(404, "job type not found");
@@ -208,6 +302,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.post(
     "/api/jobs/:id/cancel",
+    requireRole("operator"),
     asyncHandler(async (req, res) => {
       sendTransition(res, await store.cancel(parseJobId(req.params.id)), "cancel", "pending");
     })
@@ -215,6 +310,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.post(
     "/api/jobs/:id/retry",
+    requireRole("operator"),
     asyncHandler(async (req, res) => {
       sendTransition(
         res,
@@ -227,6 +323,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.get(
     "/api/schedules",
+    requireRole("viewer"),
     asyncHandler(async (_req, res) => {
       res.json(await store.listSchedules());
     })
@@ -236,6 +333,7 @@ export function createApp(store: Store, opts: AppOptions) {
   // definition twice is a no-op (declarative, safe to re-run from config).
   app.put(
     "/api/schedules/:name",
+    requireRole("admin"),
     asyncHandler(async (req, res) => {
       const input = parseNewSchedule(parseScheduleName(req.params.name), req.body);
       await requireJobType(store, input.jobType);
@@ -246,6 +344,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.patch(
     "/api/schedules/:name",
+    requireRole("operator"),
     asyncHandler(async (req, res) => {
       const enabled = (req.body as { enabled?: unknown } | undefined)?.enabled;
       if (typeof enabled !== "boolean") throw new HttpError(400, "body must be { enabled: boolean }");
@@ -257,6 +356,7 @@ export function createApp(store: Store, opts: AppOptions) {
 
   app.delete(
     "/api/schedules/:name",
+    requireRole("admin"),
     asyncHandler(async (req, res) => {
       const deleted = await store.deleteSchedule(parseScheduleName(req.params.name));
       if (!deleted) throw new HttpError(404, "schedule not found");
@@ -268,6 +368,43 @@ export function createApp(store: Store, opts: AppOptions) {
   app.use(errorHandler);
 
   return app;
+}
+
+// ---- cross-cutting middleware ----
+
+// Cheap hardening for both the JSON API and the dashboard: no MIME
+// sniffing, no referrer leaking job ids to other sites, no framing
+// (clickjacking an operator into "replay all").
+function securityHeaders(_req: Request, res: Response, next: NextFunction) {
+  res.set({
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+  });
+  next();
+}
+
+// One line per state-changing request, with the key that made it: who
+// paused that type, who replayed the dead letters. Reads aren't logged
+// (the dashboard polls them every 2 seconds).
+function auditLog(req: Request, res: Response, next: NextFunction) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.on("finish", () => {
+      const c = res.locals.caller as { name: string; role: string } | undefined;
+      console.log(`audit: ${c?.name ?? "?"} (${c?.role ?? "?"}) ${req.method} ${req.originalUrl} -> ${res.statusCode}`);
+    });
+  }
+  next();
+}
+
+// Static files plus the single-page-app fallback (any other GET outside
+// /api and /metrics gets index.html).
+function serveDashboard(app: express.Express, dir: string) {
+  const index = path.join(dir, "index.html");
+  if (!fs.existsSync(index)) throw new Error(`DASHBOARD_DIR ${dir} has no index.html (run npm run build in frontend/)`);
+  app.use(express.static(dir, { index: "index.html" }));
+  app.get(/^\/(?!api(\/|$)|metrics(\/|$)).*/, (_req, res) => res.sendFile(index));
 }
 
 // ---- async plumbing ----
@@ -343,8 +480,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 // Without this, a malformed id reaches Postgres as an invalid uuid cast
 // (error 22P02) and surfaces as a 500.
-function parseJobId(raw: string): string {
-  if (!UUID_RE.test(raw)) throw new HttpError(400, "id must be a UUID");
+function parseJobId(raw: string, what = "id"): string {
+  if (!UUID_RE.test(raw)) throw new HttpError(400, `${what} must be a UUID`);
   return raw;
 }
 
@@ -479,6 +616,11 @@ function parseJobTypeDef(name: string, body: unknown): NewJobTypeDef {
     throw new HttpError(400, "description must be a string (max 500 chars)");
   }
   if (b.paused !== undefined && typeof b.paused !== "boolean") throw new HttpError(400, "paused must be a boolean");
+  const retryBaseMs = parseOptionalInt(b.retryBaseMs, "retryBaseMs", 10, 3_600_000) ?? null;
+  const retryMaxMs = parseOptionalInt(b.retryMaxMs, "retryMaxMs", 10, 86_400_000) ?? null;
+  if (retryBaseMs !== null && retryMaxMs !== null && retryMaxMs < retryBaseMs) {
+    throw new HttpError(400, "retryMaxMs must be >= retryBaseMs");
+  }
   return {
     name,
     kind,
@@ -488,6 +630,8 @@ function parseJobTypeDef(name: string, body: unknown): NewJobTypeDef {
     defaultMaxAttempts: parseIntInRange(b.defaultMaxAttempts, "defaultMaxAttempts", 1, 100, 5),
     timeoutMs: parseIntInRange(b.timeoutMs, "timeoutMs", 100, 3_600_000, 30_000),
     paused: (b.paused as boolean | undefined) ?? false,
+    retryBaseMs,
+    retryMaxMs,
   };
 }
 

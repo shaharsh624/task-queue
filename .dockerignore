@@ -1,0 +1,11 @@
+# Build context for the Dockerfile: sources only. Dependencies and
+# builds are made inside the image.
+node_modules
+frontend/node_modules
+dist
+frontend/dist
+.git
+.claude
+*.log
+.env
+.env.*

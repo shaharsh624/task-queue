@@ -1,6 +1,6 @@
 import { Pool } from "pg";
 import { ExecutorDeps, runJobType } from "./executors";
-import { HandlerContext, registry, TerminalError } from "./handlers";
+import { HandlerContext, registry, RetryAfterError, TerminalError } from "./handlers";
 import { Job, JobTypeDef } from "./job/types";
 import { PostgresStore } from "./store/postgresStore";
 import { LeaseLostError, Store } from "./store/store";
@@ -143,10 +143,14 @@ async function runClaimedJob(store: Store, pool: Pool, workerId: string, job: Jo
       // Retryable unless the handler explicitly said otherwise. fail()
       // owns the rest of the policy: backoff while attempts remain,
       // dead-letter when they're spent or the error is terminal.
+      // A RetryAfterError (e.g. HTTP 429 with Retry-After) also says how
+      // long to wait at least.
       const retryable = !(handlerError instanceof TerminalError);
       const message = handlerError instanceof Error ? handlerError.message : String(handlerError);
-      console.log(`job ${jobId} failed (${retryable ? "retryable" : "terminal"}): ${message}`);
-      await store.fail(jobId, workerId, message, retryable);
+      const retryAfterMs = handlerError instanceof RetryAfterError ? handlerError.retryAfterMs : undefined;
+      const outcome = await store.fail(jobId, workerId, message, retryable, { retryAfterMs });
+      const next = outcome.outcome === "retry" ? `retry in ${(outcome.delayMs / 1000).toFixed(1)}s` : "dead-lettered";
+      console.log(`job ${jobId} failed (${retryable ? "retryable" : "terminal"}, ${next}): ${message}`);
     }
   } catch (err) {
     // The lease can still lapse between the last heartbeat and this

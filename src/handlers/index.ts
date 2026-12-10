@@ -7,4 +7,4 @@ registerDemoHandlers(registry);
 
 export { registry } from "./registry";
 export type { HandlerContext, JobHandler } from "./registry";
-export { TerminalError } from "./errors";
+export { RetryAfterError, TerminalError } from "./errors";

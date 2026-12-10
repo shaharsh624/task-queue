@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
+import { useCan } from "../auth";
 import { JOB_TYPE_KINDS, type JobType, type JobTypeCatalog, type JobTypeKind } from "../types";
 
 // Job types (Phase 9): what can be enqueued, and how it runs. A 'code'
@@ -88,6 +89,7 @@ export function JobTypesPanel({
   const [busy, setBusy] = useState<string | null>(null);
   // null = closed, "" = creating, a name = editing that type
   const [editing, setEditing] = useState<string | null>(null);
+  const can = useCan();
 
   async function act(name: string, fn: () => Promise<unknown>, okText: string) {
     setBusy(name);
@@ -107,9 +109,11 @@ export function JobTypesPanel({
     <section className="card schedules job-types">
       <div className="schedules-head">
         <h2>Job types</h2>
-        <button className="btn btn-small" onClick={() => setEditing(editing === null ? "" : null)}>
-          {editing === null ? "New" : "Close"}
-        </button>
+        {can("admin") && (
+          <button className="btn btn-small" onClick={() => setEditing(editing === null ? "" : null)}>
+            {editing === null ? "New" : "Close"}
+          </button>
+        )}
       </div>
 
       {editing !== null && (
@@ -142,12 +146,17 @@ export function JobTypesPanel({
                 </span>
               </div>
               <div className="schedule-actions type-actions">
+                {can("operator") && (
                 <button className="btn btn-small" title="Pick this type in the enqueue form" onClick={() => onUse(t.name)}>
                   Use
                 </button>
+                )}
+                {can("admin") && (
                 <button className="btn btn-small" onClick={() => setEditing(t.name)}>
                   Edit
                 </button>
+                )}
+                {can("operator") && (
                 <button
                   className="btn btn-small"
                   disabled={busy === t.name}
@@ -156,6 +165,8 @@ export function JobTypesPanel({
                 >
                   {t.paused ? "Resume" : "Pause"}
                 </button>
+                )}
+                {can("admin") && (
                 <button
                   className="btn btn-small btn-danger"
                   disabled={busy === t.name}
@@ -167,6 +178,7 @@ export function JobTypesPanel({
                 >
                   Delete
                 </button>
+                )}
               </div>
             </li>
           ))}
@@ -195,7 +207,8 @@ function summary(t: JobType): string {
         return "handler in code";
     }
   })();
-  return `${target} · ${t.timeoutMs / 1000}s timeout · ${t.defaultMaxAttempts} attempts`;
+  const retry = t.retryBaseMs != null || t.retryMaxMs != null ? ` · retry ${(t.retryBaseMs ?? 2000) / 1000}s..${(t.retryMaxMs ?? 300_000) / 1000}s` : "";
+  return `${target} · ${t.timeoutMs / 1000}s timeout · ${t.defaultMaxAttempts} attempts${retry}`;
 }
 
 function JobTypeForm({ existing, onSaved }: { existing: JobType | null; onSaved: (name: string) => void }) {
@@ -209,6 +222,9 @@ function JobTypeForm({ existing, onSaved }: { existing: JobType | null; onSaved:
   const [timeoutSec, setTimeoutSec] = useState(String((existing?.timeoutMs ?? 30_000) / 1000));
   const [priority, setPriority] = useState(String(existing?.defaultPriority ?? 0));
   const [maxAttempts, setMaxAttempts] = useState(String(existing?.defaultMaxAttempts ?? 5));
+  // Blank = the global default (2s base, 5 min cap).
+  const [retryBaseSec, setRetryBaseSec] = useState(existing?.retryBaseMs != null ? String(existing.retryBaseMs / 1000) : "");
+  const [retryMaxSec, setRetryMaxSec] = useState(existing?.retryMaxMs != null ? String(existing.retryMaxMs / 1000) : "");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -255,6 +271,8 @@ function JobTypeForm({ existing, onSaved }: { existing: JobType | null; onSaved:
         defaultPriority: Number(priority),
         defaultMaxAttempts: Number(maxAttempts),
         paused: existing?.paused ?? false,
+        retryBaseMs: retryBaseSec.trim() === "" ? null : Math.round(Number(retryBaseSec) * 1000),
+        retryMaxMs: retryMaxSec.trim() === "" ? null : Math.round(Number(retryMaxSec) * 1000),
       });
       onSaved(name.trim());
     } catch (err) {
@@ -338,6 +356,17 @@ function JobTypeForm({ existing, onSaved }: { existing: JobType | null; onSaved:
           <input type="number" min={1} max={100} step={1} value={maxAttempts} onChange={(e) => setMaxAttempts(e.target.value)} />
         </label>
       </div>
+      <div className="row-fields two">
+        <label>
+          Retry base (s)
+          <input type="number" min={0.01} max={3600} step={0.01} placeholder="2 (default)" value={retryBaseSec} onChange={(e) => setRetryBaseSec(e.target.value)} />
+        </label>
+        <label>
+          Retry cap (s)
+          <input type="number" min={0.01} max={86400} step={0.01} placeholder="300 (default)" value={retryMaxSec} onChange={(e) => setRetryMaxSec(e.target.value)} />
+        </label>
+      </div>
+      <span className="hint">Retry N waits base × 2^N (up to the cap) plus jitter, or longer if the downstream sent Retry-After.</span>
       {error && <div className="field-error">{error}</div>}
       <button className="btn btn-primary" type="submit" disabled={saving || configError !== null || !name.trim()}>
         {saving ? "Saving…" : existing ? "Save changes" : "Create job type"}

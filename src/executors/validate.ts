@@ -1,4 +1,5 @@
 import { JOB_TYPE_KINDS, JobTypeKind } from "../job/types";
+import { BlockedDestinationError, NetPolicy, checkUrl, netPolicyFromEnv } from "./netPolicy";
 import { FILTERS, placeholders } from "./template";
 
 // Shape checks for each kind's config. Pure (no I/O, no pg), so the API
@@ -6,6 +7,10 @@ import { FILTERS, placeholders } from "./template";
 // again before running one (a row may have been written by hand, or by
 // an older version). Templates are checked for syntax only: whether
 // {{payload.x}} exists is only known when a job runs.
+//
+// `policy` is the http destination policy (netPolicy.ts), read from the
+// environment by default: the API and the workers should share
+// HTTP_ALLOWED_HOSTS, but only the worker's check is the real guard.
 
 export interface HttpConfig {
   method: string;
@@ -17,6 +22,7 @@ export interface HttpConfig {
   retryStatus?: number[]; // default: 408, 429 and any 5xx
   maxResponseBytes?: number; // default 64 KB
   idempotencyHeader?: string | false; // default "Idempotency-Key"
+  followRedirects?: boolean; // default true (each hop re-checked, max 5)
 }
 
 export interface EmailConfig {
@@ -71,7 +77,11 @@ export class ConfigError extends Error {
 }
 
 // Throws ConfigError listing every problem, or returns the config typed.
-export function validateConfig(kind: JobTypeKind, config: unknown): Record<string, unknown> {
+export function validateConfig(
+  kind: JobTypeKind,
+  config: unknown,
+  policy: NetPolicy = netPolicyFromEnv()
+): Record<string, unknown> {
   const p: string[] = [];
   if (!(JOB_TYPE_KINDS as readonly string[]).includes(kind)) {
     throw new ConfigError([`kind must be one of: ${JOB_TYPE_KINDS.join(", ")}`]);
@@ -84,7 +94,7 @@ export function validateConfig(kind: JobTypeKind, config: unknown): Record<strin
     case "code":
       break; // the handler lives in code; nothing to configure
     case "http":
-      checkHttp(c, p);
+      checkHttp(c, p, policy);
       break;
     case "email":
       checkEmail(c, p);
@@ -104,10 +114,16 @@ export function validateConfig(kind: JobTypeKind, config: unknown): Record<strin
   return c;
 }
 
-function checkHttp(c: Record<string, unknown>, p: string[]) {
+function checkHttp(c: Record<string, unknown>, p: string[], policy: NetPolicy) {
   if (!isNonEmptyString(c.url)) p.push("http: url is required");
   else if (!c.url.trimStart().startsWith("{{") && !/^https?:\/\//i.test(c.url)) {
     p.push("http: url must start with http:// or https://");
+  } else {
+    const problem = staticDestinationProblem(c.url, policy);
+    if (problem) p.push(`http: ${problem}`);
+  }
+  if (c.followRedirects !== undefined && typeof c.followRedirects !== "boolean") {
+    p.push("http: followRedirects must be a boolean");
   }
   if (c.method !== undefined && !(HTTP_METHODS as readonly unknown[]).includes(c.method)) {
     p.push(`http: method must be one of ${HTTP_METHODS.join(", ")}`);
@@ -123,6 +139,27 @@ function checkHttp(c: Record<string, unknown>, p: string[]) {
     p.push("http: idempotencyHeader must be a header name or false");
   }
   if ((c.method === "GET" || c.method === "HEAD") && c.body !== undefined) p.push(`http: ${c.method} can't have a body`);
+}
+
+// The destination check, when the scheme and host are literal (the
+// path and query may still be templates). A templated host is only
+// knowable when a job runs; the worker checks it then.
+function staticDestinationProblem(url: string, policy: NetPolicy): string | null {
+  const origin = /^(https?:\/\/[^/?#]*)/i.exec(url)?.[1];
+  if (!origin || origin.includes("{{")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return "url is not a valid URL";
+  }
+  try {
+    checkUrl(parsed, policy);
+    return null;
+  } catch (err) {
+    if (err instanceof BlockedDestinationError) return `url refused: ${err.message}`;
+    throw err;
+  }
 }
 
 function checkEmail(c: Record<string, unknown>, p: string[]) {
