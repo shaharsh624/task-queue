@@ -4,12 +4,15 @@
     "private": true,
     "scripts": {
         "build": "tsc",
-        "worker": "ts-node src/worker.ts",
-        "enqueue": "ts-node src/cli.ts",
         "typecheck": "tsc --noEmit",
-        "api": "ts-node src/api/server.ts",
-        "reaper": "ts-node src/reaper.ts",
-        "scheduler": "ts-node src/scheduler.ts"
+        "api": "node --env-file-if-exists=.env -r ts-node/register src/api/server.ts",
+        "worker": "node --env-file-if-exists=.env -r ts-node/register src/worker.ts",
+        "reaper": "node --env-file-if-exists=.env -r ts-node/register src/reaper.ts",
+        "scheduler": "node --env-file-if-exists=.env -r ts-node/register src/scheduler.ts",
+        "migrate": "node --env-file-if-exists=.env -r ts-node/register src/migrate.ts",
+        "keys": "node --env-file-if-exists=.env -r ts-node/register src/keys.ts",
+        "enqueue": "node --env-file-if-exists=.env -r ts-node/register src/cli.ts",
+        "ts": "node --env-file-if-exists=.env -r ts-node/register"
     },
     "dependencies": {
         "cors": "^2.8.6",

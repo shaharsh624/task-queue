@@ -14,7 +14,7 @@ import { createApp } from "./app";
 // dashboard itself), DASHBOARD_DIR (a built frontend/dist to serve at /).
 //
 // Every route except /api/health needs an API key: create the first
-// admin key with `npx ts-node src/keys.ts create --name=me --role=admin`.
+// admin key with `npm run keys '--' create --name=me --role=admin`.
 
 const DB_URL =
   process.env.DATABASE_URL ?? "postgres://taskqueue:taskqueue@localhost:5432/taskqueue";
@@ -44,7 +44,7 @@ async function main() {
     .listApiKeys()
     .then((keys) => {
       if (!keys.some((k) => k.role === "admin" && !k.revokedAt)) {
-        console.log("note: no admin API key exists. Create one: npx ts-node src/keys.ts create --name=me --role=admin");
+        console.log("note: no admin API key exists. Create one: npm run keys '--' create --name=me --role=admin");
       }
     })
     .catch((err) => console.error("could not list API keys:", err.message));

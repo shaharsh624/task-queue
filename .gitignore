@@ -71,3 +71,6 @@ frontend/dist/
 
 # Phase 9: scripts/ holds the allowlisted scripts for the `script` job kind (not build output)
 !/scripts/*.js
+
+# Local environment (see .env.example)
+/.env

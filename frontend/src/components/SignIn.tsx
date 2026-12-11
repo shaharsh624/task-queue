@@ -46,7 +46,7 @@ export function SignIn({ reason, onSignedIn }: { reason: string | null; onSigned
           {busy ? "Checking…" : "Sign in"}
         </button>
         <p className="muted small">
-          No key yet? On the server: <code>npx ts-node src/keys.ts create --name=me --role=admin</code>
+          No key yet? On the server: <code>npm run keys '--' create --name=me --role=admin</code>
         </p>
       </form>
     </div>

@@ -9,6 +9,17 @@ typechecked and build-verified already — it should run cleanly.
 - Node.js 18+
 - Docker (for Postgres)
 
+## 0. Local settings (`.env`)
+
+```powershell
+Copy-Item .env.example .env   # then edit: e.g. POSTGRES_PORT=5433 and the matching DATABASE_URL
+```
+
+`docker compose` and the npm scripts (`npm run api`, `worker`, `reaper`,
+`scheduler`, `migrate`, `keys`, `enqueue`, and `npm run ts <file>` for tests)
+read it. In PowerShell, pass flags through npm with a quoted `'--'`:
+`npm run keys '--' create --name=me --role=admin`.
+
 ## 1. Start Postgres
 
 ```powershell

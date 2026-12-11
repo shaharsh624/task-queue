@@ -45,10 +45,12 @@ Advanced backend engineer, fluent in TypeScript/Node and Python. Works on Window
 
 ## Running things (PowerShell)
 
+Local settings live in `.env` (git-ignored; copy `.env.example`). `docker compose` reads it for `${POSTGRES_PORT}` etc., and the npm scripts (`api`, `worker`, `reaper`, `scheduler`, `migrate`, `keys`, `enqueue`, and `ts <file>` for anything else, e.g. tests) run `node --env-file-if-exists=.env -r ts-node/register`. Shell variables win over the file. Test runs inherit `.env` too (and pass it to the processes they spawn), so keep it to machine settings. Plain `npx ts-node ...` does not read `.env`.
+
 ```powershell
 docker compose up -d
-npx ts-node src/migrate.ts          # all pending migrations; on the dev DB 0001-0011 were applied by hand and baselined (--baseline=0011)
-npx ts-node src/keys.ts create --name=me --role=admin
+npm run migrate                     # all pending migrations; on the dev DB 0001-0011 were applied by hand and baselined (--baseline=0011)
+npm run keys '--' create --name=me --role=admin
 npm install
 npm run typecheck
 npx ts-node src/worker.ts
@@ -75,7 +77,7 @@ A full local stack is API + worker(s) + reaper + scheduler + `frontend` dev serv
 
 - **A native Windows `postgresql-x64-16` service also listens on 5432** and answers `localhost`, causing "password authentication failed". Use `POSTGRES_PORT=5433` for compose plus a matching `DATABASE_URL`, or stop the service.
 - **Never spawn workers via `npx` with `shell: true` on Windows.** `child.kill()` kills only the shell and orphans the node process. Use `startProcess()` in `src/test/harness.ts` (plain `node -r ts-node/register`). `spawnWorkers.ts` was fixed this way.
-- **`npm run <script> -- --flag=value` does not forward flags on the owner's npm version.** Use `npx ts-node src/cli.ts --type=... --payload='{"a":1}' --priority=2` directly.
+- **In PowerShell, quote the `--` for npm: `npm run keys '--' create --name=me`.** `npm` resolves to the `npm.ps1` shim, and PowerShell strips a bare `--` before a script sees it, so npm then eats the `--flags` itself. `'--'` or `npm.cmd run ... -- ...` works (checked on npm 10.8.2).
 - Files show as modified in git because of CRLF/LF line endings only (no content diff). Consider a `.gitattributes` or `core.autocrlf` setting.
 
 ## Roadmap and status
